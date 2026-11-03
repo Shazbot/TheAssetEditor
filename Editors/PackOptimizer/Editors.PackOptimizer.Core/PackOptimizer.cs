@@ -12,6 +12,17 @@ namespace Editors.PackOptimizer.Core
         Culture = 1,
     }
 
+    /// <summary>What the atlas does with a source-texture sibling group some parts of which cannot be atlased.</summary>
+    public enum PackOptimizerSiblingPolicy
+    {
+        /// <summary>A group is atlased entirely or not at all, so no source texture stays resident next to its atlas (default).</summary>
+        AllOrNothing = 0,
+        /// <summary>Parts that can be atlased are, even when a sibling keeps the source texture: the texture earns no
+        /// retirement credit unless every reference is rewritten, and the batch must pass the normal gate. Structural
+        /// constraints (unresolved material bindings, structural merge components) still apply.</summary>
+        PartialPriced = 1,
+    }
+
     /// <summary>How far the atlas source-texture sibling rule links parts that share a source texture.</summary>
     public enum PackOptimizerSiblingScope
     {
@@ -251,6 +262,7 @@ namespace Editors.PackOptimizer.Core
         /// of the texture (<see cref="PackOptimizerSiblingScope.Pack"/>).
         /// </summary>
         public PackOptimizerSiblingScope SiblingScope { get; init; } = PackOptimizerSiblingScope.Model;
+        public PackOptimizerSiblingPolicy AtlasSiblingPolicy { get; init; } = PackOptimizerSiblingPolicy.AllOrNothing;
         public PackOptimizerAtlasStageOrder AtlasStageOrder { get; init; } = PackOptimizerAtlasStageOrder.BeforeRepack;
         /// <summary>
         /// Adds the shared-repack saving the rigids of an atlas batch would lose (atlasing runs before the
@@ -259,6 +271,11 @@ namespace Editors.PackOptimizer.Core
         /// output is unaffected.
         /// </summary>
         public bool ChargeAtlasForLostRepack { get; init; } = true;
+        /// <summary>Multiplies the predicted lost repack bytes (global and scenario share) the gate charges. 1.0 charges the
+        /// early repack estimate, which is an upper bound of what the repack realises. The default 0.9 is the
+        /// calibration against the paired atlases-off runs (realised loss / predicted loss: TEB 0.91 and Albion 0.81 at scale 1.0,
+        /// 1.01 and 0.90 at 0.9).</summary>
+        public double AtlasRepackChargeScale { get; init; } = 0.9;
         public PackOptimizerAtlasLayout AtlasLayout { get; init; } = PackOptimizerAtlasLayout.Charts;
         public bool CrossRigidOnly { get; init; }
         public bool CrossRigidMerges { get; init; }
@@ -331,7 +348,7 @@ namespace Editors.PackOptimizer.Core
         /// (OutputVersionGoldenTests): it pins a hash of the output of the optimizer's deterministic output
         /// stages next to this number, so changing the output without bumping the version fails the test.
         /// </summary>
-        public const int OutputVersion = 53;
+        public const int OutputVersion = 54;
 
         /// <summary>
         /// Version of the consumer scan and probe results (what makes another mod relevant) and of the format

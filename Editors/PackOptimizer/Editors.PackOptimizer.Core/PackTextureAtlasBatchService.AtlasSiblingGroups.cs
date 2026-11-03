@@ -18,7 +18,17 @@
             string BlockReason,
             int ModelCount = 1,
             bool CrossModelBlock = false,
-            string Texture = "");
+            string Texture = "",
+            bool UnsafeBlocker = false);
+
+        // AtlasSiblingPolicy.PartialPriced relaxes only the value side of the rule (the source texture
+        // stays resident next to the atlas, which the gate prices: a texture earns retirement credit only
+        // when every reference is rewritten). A blocker that is not an identifiable atlas-eligible-type
+        // part (a material binding without a resolved mesh key) is a structural unknown and still removes
+        // the group, as do structural merge components (see CloseSourceTextureSiblingGroups).
+        private static bool SiblingGroupRemovesMembers(BatchState state, SourceTextureSiblingGroup group)
+            => group.IsOpen &&
+               (state.SiblingPolicy == PackOptimizerSiblingPolicy.AllOrNothing || group.UnsafeBlocker);
 
         private const long SiblingLinkMinimumTextureBytes = 64 * 1024;
         private const int SiblingTopGroupCount = 10;
@@ -127,7 +137,7 @@
             var lookups = new Dictionary<
                 string,
                 ILookup<string, AtlasValueGateSourceReference>>(StringComparer.OrdinalIgnoreCase);
-            var pairBlockers = new List<(MeshKey Member, string Reason, bool Cross)>();
+            var pairBlockers = new List<(MeshKey Member, string Reason, bool Cross, bool Unsafe)>();
             var consumersByKey = new Dictionary<MeshKey, HashSet<string>>();
             var keysByTexture = new Dictionary<string, HashSet<MeshKey>>(StringComparer.Ordinal);
 
@@ -190,7 +200,8 @@
                         members[0],
                         $"{DescribeBlocker(reference)} in the same model ({pairKey.Consumer}) uses " +
                         $"the same source texture {pairKey.Texture} and cannot be atlased",
-                        false));
+                        false,
+                        reference.Mesh is null));
                     blockerRecorded = true;
                 }
             }
@@ -265,7 +276,8 @@
                             $"{DescribeBlocker(reference)} in another model " +
                             $"({reference.ConsumerAssetPath}) uses the same source texture " +
                             $"{texture} and cannot be atlased",
-                            true));
+                            true,
+                            reference.Mesh is null));
                         blockerRecorded = true;
                     }
                 }
@@ -290,10 +302,13 @@
             // spanned models.
             var blockerByRoot = new Dictionary<MeshKey, string>();
             var crossBlockerRoots = new HashSet<MeshKey>();
-            foreach (var (member, reason, cross) in pairBlockers.OrderBy(entry => entry.Cross))
+            var unsafeBlockerRoots = new HashSet<MeshKey>();
+            foreach (var (member, reason, cross, unsafeBlocker) in pairBlockers.OrderBy(entry => entry.Cross))
             {
                 var root = Find(member);
                 blockerByRoot.TryAdd(root, reason);
+                if (unsafeBlocker)
+                    unsafeBlockerRoots.Add(root);
                 if (cross)
                     crossBlockerRoots.Add(root);
             }
@@ -324,7 +339,8 @@
                             .OrderByDescending(entry => entry.Count)
                             .ThenBy(entry => entry.Key, StringComparer.Ordinal)
                             .Select(entry => entry.Key)
-                            .FirstOrDefault() ?? string.Empty));
+                            .FirstOrDefault() ?? string.Empty,
+                        unsafeBlockerRoots.Contains(root)));
             }
 
             return result;
@@ -370,6 +386,7 @@
 
             // Units: sibling groups joined with the structural merge components that are
             // already atomic, so a unit is never split by either rule.
+            var structuralKeys = new HashSet<MeshKey>();
             var parent = new Dictionary<MeshKey, MeshKey>();
             MeshKey Find(MeshKey key)
             {
@@ -417,6 +434,7 @@
 
                     foreach (var member in present.Skip(1))
                         Union(present[0], member);
+                    structuralKeys.UnionWith(present);
                 }
             }
 
@@ -434,12 +452,17 @@
             }
 
             var openReasonByUnit = new Dictionary<MeshKey, string>();
-            foreach (var group in groups.Where(group => group.IsOpen))
+            foreach (var group in groups.Where(group => SiblingGroupRemovesMembers(state, group)))
                 openReasonByUnit.TryAdd(Find(group.Members[0]), group.BlockReason);
 
-            // Open units: nothing can complete them, leave every member unchanged.
+            // Open units: nothing can complete them, leave every member unchanged (PartialPriced keeps the
+            // members of a group whose blockers are identifiable parts; the gate prices the resident texture).
             var removedKeys = new HashSet<MeshKey>();
-            foreach (var group in groups.Where(group => group.IsOpen))
+            var partial = state.SiblingPolicy == PackOptimizerSiblingPolicy.PartialPriced;
+            var freedKeys = new HashSet<MeshKey>();
+            foreach (var group in groups.Where(group => group.IsOpen && !SiblingGroupRemovesMembers(state, group)))
+                freedKeys.UnionWith(group.Members.Where(candidateByKey.ContainsKey));
+            foreach (var group in groups.Where(group => SiblingGroupRemovesMembers(state, group)))
             {
                 var members = group.Members
                     .Where(candidateByKey.ContainsKey)
@@ -509,6 +532,15 @@
                     continue;
                 }
 
+                // PartialPriced: a unit tied only by the sibling rule may stay spread over batches (each batch
+                // is priced alone, the source texture earns no credit until every reference is rewritten).
+                // A unit with a structural merge component stays atomic.
+                if (partial && !unit.Any(structuralKeys.Contains))
+                {
+                    freedKeys.UnionWith(unit);
+                    continue;
+                }
+
                 RemoveAtlasFamilyMembers(
                     state,
                     working,
@@ -532,15 +564,22 @@
 
                 var keys = group.Members.ToHashSet();
                 state.SourceTextureSiblingGroups.Add(keys);
-                if (keys.Count >= 2)
+                // PartialPriced: a sibling group is not an atomic family; the gate may accept part of it.
+                if (keys.Count >= 2 && !partial)
                     RegisterLodAtlasFamily(state, keys);
             }
+
+            freedKeys.ExceptWith(removedKeys);
+            state.SourceTextureSiblingFreedKeys.UnionWith(freedKeys);
 
             // A unit that joined sibling groups with a structural component is one execution
             // unit for the value gate as well.
             foreach (var unit in closedUnits)
             {
                 if (unit.Any(removedKeys.Contains))
+                    continue;
+
+                if (partial && !unit.Any(structuralKeys.Contains))
                     continue;
 
                 RegisterLodAtlasFamily(state, unit);
@@ -561,6 +600,25 @@
                 expectedEntitiesByMesh,
             int acceptedEconomicsStartIndex)
         {
+            if (state.SiblingPolicy == PackOptimizerSiblingPolicy.PartialPriced)
+            {
+                // Nothing is dropped: a partial group keeps its source texture, which the gate already priced
+                // (no retirement credit while a reference is not rewritten). Only account for it.
+                var acceptedPartial = result
+                    .SelectMany(batch => batch)
+                    .Select(candidate => candidate.Key)
+                    .ToHashSet();
+                state.SourceTextureSiblingFreedAcceptedKeys.UnionWith(
+                    state.SourceTextureSiblingFreedKeys.Where(acceptedPartial.Contains));
+                foreach (var group in state.SourceTextureSiblingGroups)
+                {
+                    if (group.Overlaps(acceptedPartial) && !group.IsSubsetOf(acceptedPartial))
+                        state.SourceTextureSiblingPartialGroupsAccepted.Add(group);
+                }
+
+                return;
+            }
+
             if (state.SourceTextureSiblingGroups.Count == 0 || result.Count == 0)
                 return;
 

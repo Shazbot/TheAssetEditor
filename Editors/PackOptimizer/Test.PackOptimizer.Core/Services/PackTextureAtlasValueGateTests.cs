@@ -8160,6 +8160,109 @@ namespace Test.PackOptimizer.Core
         }
 
         [Test]
+        public void SourceTextureSiblings_PartialPriced_KeepsMembersWhenTheBlockerIsAnIdentifiablePart()
+        {
+            const string rigid = "models/sibling.rigid_model_v2";
+            const string wsModel = "variantmeshes\\sibling.wsmodel";
+            const string texture = "variantmeshes\\tex\\sibling_01_base_colour.dds";
+            var state = CreateSiblingTestState();
+            SetStateProperty(
+                state,
+                "SiblingPolicy",
+                Enum.Parse(typeof(Editors.PackOptimizer.Core.PackOptimizerSiblingPolicy), "PartialPriced"));
+            var lod0 = CreateSiblingTestCandidate(rigid, 0, 2, texture, wsModel);
+            var lod1 = CreateSiblingTestCandidate(rigid, 1, 2, texture, wsModel);
+            var nonCandidate = GetServiceNestedType("MeshKey")
+                .GetConstructors(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
+                .Single()
+                .Invoke([rigid, 0, 3]);
+            SetSiblingSourceIndex(
+                state,
+                texture,
+                CreateSiblingSourceReference(GetCandidateKey(lod0), wsModel),
+                CreateSiblingSourceReference(GetCandidateKey(lod1), wsModel),
+                CreateSiblingSourceReference(nonCandidate, wsModel));
+
+            var closed = CloseAtlasPlanningTestBatches(state, (lod0, lod1));
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(closed.SelectMany(batch => batch).Count(), Is.EqualTo(2));
+                Assert.That(GetStateProperty<int>(state, "SourceTextureSiblingCandidatesRejected"), Is.Zero);
+                Assert.That(GetStateProperty<IEnumerable>(state, "SourceTextureSiblingFreedKeys").Cast<object>().Count(), Is.EqualTo(2));
+                Assert.That(GetStateProperty<IList>(state, "LodAwareAtlasFamilies"), Is.Empty);
+                Assert.That(GetSkipReasons(state, GetCandidateKey(lod0)), Is.Empty);
+            });
+        }
+
+        [Test]
+        public void SourceTextureSiblings_PartialPriced_StillRejectsAnUnresolvedMaterialBinding()
+        {
+            const string rigid = "models/sibling.rigid_model_v2";
+            const string wsModel = "variantmeshes\\sibling.wsmodel";
+            const string texture = "variantmeshes\\tex\\sibling_01_base_colour.dds";
+            var state = CreateSiblingTestState();
+            SetStateProperty(
+                state,
+                "SiblingPolicy",
+                Enum.Parse(typeof(Editors.PackOptimizer.Core.PackOptimizerSiblingPolicy), "PartialPriced"));
+            var lod0 = CreateSiblingTestCandidate(rigid, 0, 2, texture, wsModel);
+            var lod1 = CreateSiblingTestCandidate(rigid, 1, 2, texture, wsModel);
+            SetSiblingSourceIndex(
+                state,
+                texture,
+                CreateSiblingSourceReference(GetCandidateKey(lod0), wsModel),
+                CreateSiblingSourceReference(GetCandidateKey(lod1), wsModel),
+                CreateSiblingSourceReference(null, wsModel));
+
+            var closed = CloseAtlasPlanningTestBatches(state, (lod0, lod1));
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(closed, Is.Empty);
+                Assert.That(GetStateProperty<int>(state, "SourceTextureSiblingCandidatesRejected"), Is.EqualTo(2));
+                Assert.That(GetStateProperty<IEnumerable>(state, "SourceTextureSiblingFreedKeys").Cast<object>().Count(), Is.Zero);
+            });
+        }
+
+        [Test]
+        public void SourceTextureSiblings_PartialPriced_ScatteredSiblingsStayInTheirBatchesWithoutAFamily()
+        {
+            const string rigid = "models/sibling.rigid_model_v2";
+            const string wsModel = "variantmeshes\\sibling.wsmodel";
+            const string texture = "variantmeshes\\tex\\sibling_01_base_colour.dds";
+            var state = CreateSiblingTestState();
+            SetStateProperty(
+                state,
+                "SiblingPolicy",
+                Enum.Parse(typeof(Editors.PackOptimizer.Core.PackOptimizerSiblingPolicy), "PartialPriced"));
+            var lod0 = CreateSiblingTestCandidate(rigid, 0, 2, texture, wsModel);
+            var lod1 = CreateSiblingTestCandidate(rigid, 1, 2, texture, wsModel);
+            SetSiblingSourceIndex(
+                state,
+                texture,
+                CreateSiblingSourceReference(GetCandidateKey(lod0), wsModel),
+                CreateSiblingSourceReference(GetCandidateKey(lod1), wsModel));
+
+            var closed = CloseAtlasPlanningTestBatches(state, (lod0, null), (lod1, null));
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(closed.SelectMany(batch => batch).Count(), Is.EqualTo(2));
+                Assert.That(GetStateProperty<IList>(state, "LodAwareAtlasFamilies"), Is.Empty);
+                Assert.That(GetStateProperty<int>(state, "SourceTextureSiblingCandidatesRejected"), Is.Zero);
+            });
+        }
+
+        [Test]
+        public void SourceTextureRetirement_PartialGroupEarnsNoCreditWhileAReferenceIsStillResident()
+        {
+            // Two of three references rewritten: the sibling that cannot be atlased keeps the texture.
+            Assert.That(IsSourceTextureRetired(true, false, 3, 2), Is.False);
+            Assert.That(IsSourceTextureRetired(true, false, 3, 3), Is.True);
+        }
+
+        [Test]
         public void SourceTextureSiblings_DifferentConsumerAssets_AreNotSiblings()
         {
             const string texture = "variantmeshes\\tex\\shared_vanilla_base_colour.dds";

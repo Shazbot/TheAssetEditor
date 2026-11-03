@@ -1045,6 +1045,12 @@ namespace Editors.PackOptimizer.Core
             // Source-texture sibling groups (one consumer asset referencing one source texture
             // from several atlas candidates). Closed groups are all-or-nothing for the atlas.
             public List<HashSet<MeshKey>> SourceTextureSiblingGroups { get; } = [];
+            // PartialPriced bookkeeping: candidates kept although AllOrNothing would have rejected them, the
+            // ones the value gate accepted, and the closed groups left partially accepted.
+            public HashSet<MeshKey> SourceTextureSiblingFreedKeys { get; } = [];
+            public HashSet<MeshKey> SourceTextureSiblingFreedAcceptedKeys { get; } = [];
+            public HashSet<HashSet<MeshKey>> SourceTextureSiblingPartialGroupsAccepted { get; } =
+                new(ReferenceEqualityComparer.Instance);
             public int SourceTextureSiblingGroupCount { get; set; }
             public int SourceTextureSiblingClosedGroupCount { get; set; }
             public int SourceTextureSiblingOpenGroupCount { get; set; }
@@ -1231,6 +1237,8 @@ namespace Editors.PackOptimizer.Core
             public long AtlasValueGateNetBcnBytesAccepted { get; set; }
             // ChargeAtlasForLostRepack bookkeeping (see AtlasRepackCharge.cs).
             public bool ChargeAtlasForLostRepack { get; set; }
+            public double AtlasRepackChargeScale { get; set; } = 1.0;
+            public PackOptimizerSiblingPolicy SiblingPolicy { get; set; } = PackOptimizerSiblingPolicy.AllOrNothing;
             // Atlas layout mode and its bookkeeping (see AtlasChartLayout.cs).
             public PackOptimizerAtlasLayout AtlasLayout { get; set; }
             public AtlasChartLayoutStats AtlasChartStats { get; } = new();

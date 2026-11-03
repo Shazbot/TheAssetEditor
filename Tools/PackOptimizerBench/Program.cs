@@ -17,7 +17,7 @@ using Shared.Core.Settings;
 // Headless runner for PackOptimizer.Run, for measuring the batch tool's runtime
 // and checking that an optimisation leaves its output unchanged (fingerprint.txt).
 //
-//   PackOptimizerBench [--source <pack>] [--game-dir <data folder>] [--out <folder>] [--tag <name>] [--atlases true] [--editor-lods false] [--report-diagnostics false] [--prune-dead-files true] [--switch-opaque-alpha true] [--editor-lod-levels 0.02:locked,0.04:locked:cap2,0.08:free:attr0.5:bone0.5:cap2] [--army-scope culture|subculture] [--sibling-scope model|pack] [--atlas-order before-repack|after-repack-estimate] [--atlas-repack-charge true|false]
+//   PackOptimizerBench [--source <pack>] [--game-dir <data folder>] [--out <folder>] [--tag <name>] [--atlases true] [--editor-lods false] [--report-diagnostics false] [--prune-dead-files true] [--switch-opaque-alpha true] [--editor-lod-levels 0.02:locked,0.04:locked:cap2,0.08:free:attr0.5:bone0.5:cap2] [--army-scope culture|subculture] [--sibling-scope model|pack] [--atlas-order before-repack|after-repack-estimate] [--atlas-repack-charge true|false] [--atlas-repack-charge-scale 1.0] [--atlas-sibling-policy all-or-nothing|partial-priced]
 //                      [--cross-rigid-merges false] [--xr-physical-mib-per-draw N] [--xr-resident-mib-per-draw N] [--xr-growth-cap-mib N] [--xr-min-single-vmd-draws N] [--xr-max-drawcall-increase N|inf] [--xr-drawcall-price X|inf] [--xr-drawcall-frontier true] [--lod-weights w0,w1,w2,w3] [--xr-joint-cap N]
 //                      [--repack-min-set-kib N] [--repack-min-group-kib N]
 //                      [--consumer <pack>]... [--consumer-list <file>] [--source-index <n>]
@@ -169,6 +169,26 @@ internal static class Program
             return 2;
         }
 
+        var siblingPolicy = PackOptimizerSiblingPolicy.AllOrNothing;
+        if (options.TryGetValue("atlas-sibling-policy", out var siblingPolicyText))
+        {
+            var normalizedPolicy = siblingPolicyText.Replace("-", string.Empty, StringComparison.Ordinal);
+            if (!Enum.TryParse(normalizedPolicy, ignoreCase: true, out siblingPolicy))
+            {
+                Console.Error.WriteLine($"Unknown --atlas-sibling-policy '{siblingPolicyText}' (all-or-nothing|partial-priced).");
+                return 2;
+            }
+        }
+
+        var repackChargeScale = new PackOptimizerOptions().AtlasRepackChargeScale;
+        if (options.TryGetValue("atlas-repack-charge-scale", out var chargeScaleText) &&
+            (!double.TryParse(chargeScaleText, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out repackChargeScale) ||
+             repackChargeScale < 0))
+        {
+            Console.Error.WriteLine($"Invalid --atlas-repack-charge-scale '{chargeScaleText}' (a number >= 0).");
+            return 2;
+        }
+
         var atlasStageOrder = PackOptimizerAtlasStageOrder.BeforeRepack;
         if (options.TryGetValue("atlas-order", out var atlasOrderText))
         {
@@ -287,6 +307,8 @@ internal static class Program
                 BuildAtlases = buildAtlases,
                 AtlasStageOrder = atlasStageOrder,
                 AtlasLayout = atlasLayout,
+                AtlasSiblingPolicy = siblingPolicy,
+                AtlasRepackChargeScale = repackChargeScale,
                 ChargeAtlasForLostRepack = !options.GetValueOrDefault("atlas-repack-charge", "true").Equals("false", StringComparison.OrdinalIgnoreCase),
                 DownscaleTextures = true,
                 SharedTextureRepack = true,

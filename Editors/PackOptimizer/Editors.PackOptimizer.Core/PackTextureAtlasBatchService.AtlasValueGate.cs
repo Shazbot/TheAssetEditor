@@ -4183,7 +4183,8 @@ namespace Editors.PackOptimizer.Core
                                         source))),
                     texture => probabilityByTexture.TryGetValue(texture, out var probability)
                         ? Math.Max(probability, batchProbability)
-                        : batchProbability);
+                        : batchProbability,
+                    state.AtlasRepackChargeScale);
             }
 
             estimate = new AtlasValueGateResidencyEstimate(

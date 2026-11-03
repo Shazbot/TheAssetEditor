@@ -96,6 +96,23 @@ namespace Test.PackOptimizer.Core
         }
 
         [Test]
+        public void Loss_ScaleMultipliesTheGlobalAndTheScenarioBytes()
+        {
+            var index = Index(("t1", 100, ["a"]), ("t2", 50, ["a"]));
+
+            var unscaled = PackTextureAtlasBatchService.CalculateAtlasRepackLoss(
+                index, ["a"], _ => false, _ => 0.5);
+            var scaled = PackTextureAtlasBatchService.CalculateAtlasRepackLoss(
+                index, ["a"], _ => false, _ => 0.5, 0.5);
+
+            Assert.That(unscaled.Bytes, Is.EqualTo(150));
+            Assert.That(scaled.Bytes, Is.EqualTo(75));
+            Assert.That(scaled.ExpectedBytes, Is.EqualTo(unscaled.ExpectedBytes * 0.5).Within(1e-9));
+            Assert.That(PackTextureAtlasBatchService.ScaleAtlasRepackBytes(1001, 1.0), Is.EqualTo(1001));
+            Assert.That(PackTextureAtlasBatchService.ScaleAtlasRepackBytes(1001, 0.25), Is.EqualTo(250));
+        }
+
+        [Test]
         public void Loss_IsZeroWhenNoChangedRigidIsInTheIndex()
         {
             var loss = PackTextureAtlasBatchService.CalculateAtlasRepackLoss(

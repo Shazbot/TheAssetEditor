@@ -251,6 +251,8 @@ namespace Editors.PackOptimizer.Core
                 state.BuildAtlases = buildAtlases;
                 state.AtlasLayout = buildAtlases && !crossRigidOnly ? options.AtlasLayout : PackOptimizerAtlasLayout.Bbox;
                 state.AtlasAfterRepackEstimateRequested = atlasEstimateAfterRepack;
+                state.AtlasRepackChargeScale = options.AtlasRepackChargeScale;
+                state.SiblingPolicy = options.AtlasSiblingPolicy;
                 state.ChargeAtlasForLostRepack = options.ChargeAtlasForLostRepack &&
                     buildAtlases &&
                     !crossRigidOnly;

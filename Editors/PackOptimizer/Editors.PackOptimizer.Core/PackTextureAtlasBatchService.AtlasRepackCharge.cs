@@ -81,7 +81,8 @@ namespace Editors.PackOptimizer.Core
             AtlasRepackLossIndex index,
             IEnumerable<string> changedRigids,
             Func<string, bool> isExcluded,
-            Func<string, double> scenarioProbability)
+            Func<string, double> scenarioProbability,
+            double scale = 1.0)
         {
             var lost = new SortedDictionary<string, AtlasRepackLossTexture>(StringComparer.OrdinalIgnoreCase);
             var rigids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -104,13 +105,18 @@ namespace Editors.PackOptimizer.Core
             double expected = 0;
             foreach (var texture in lost.Values)
             {
-                bytes += texture.BytesSaved;
-                expected += texture.BytesSaved *
+                bytes += ScaleAtlasRepackBytes(texture.BytesSaved, scale);
+                expected += ScaleAtlasRepackBytes(texture.BytesSaved, scale) *
                             Math.Clamp(scenarioProbability(texture.Texture), 0.0, 1.0);
             }
 
             return new AtlasRepackLoss(bytes, expected, lost.Keys.ToArray(), rigids.Count);
         }
+
+        // AtlasRepackChargeScale: the charge is the predicted loss times a calibration factor. 1.0 (the
+        // default) leaves the bytes untouched.
+        internal static long ScaleAtlasRepackBytes(long bytes, double scale)
+            => scale == 1.0 ? bytes : (long)Math.Round(bytes * scale);
 
         private static AtlasRepackLossIndex? GetAtlasRepackLossIndex(BatchState state)
         {
@@ -198,7 +204,7 @@ namespace Editors.PackOptimizer.Core
 
                 newlyCharged.Add(texture);
                 if (index.Textures.TryGetValue(texture, out var entry))
-                    bytes += entry.BytesSaved;
+                    bytes += ScaleAtlasRepackBytes(entry.BytesSaved, state.AtlasRepackChargeScale);
             }
 
             if (newlyCharged.Count == 0)
@@ -293,10 +299,15 @@ namespace Editors.PackOptimizer.Core
             sb.AppendLine(
                 $"Textures in the prediction index: {index.Textures.Count:N0} " +
                 $"({FormatMiB(index.TotalBytes)} total predicted repack saving, {index.ByRigid.Count:N0} mod-owned rigids).");
+            sb.AppendLine($"Charge scale (AtlasRepackChargeScale, multiplies the predicted loss): {state.AtlasRepackChargeScale:0.###}");
             sb.AppendLine($"Batches charged: {state.AtlasRepackChargeBatchesCharged:N0}");
             sb.AppendLine($"Textures charged: {state.AtlasRepackChargedTextures.Count:N0}");
             sb.AppendLine($"Lost repack charged, global: {FormatMiB(state.AtlasRepackChargedBytesAccepted)}");
             sb.AppendLine($"Lost repack charged, scenario share: {FormatMiB(state.AtlasRepackChargedExpectedBytesAccepted)}");
+            sb.AppendLine(
+                $"Lost repack charged, global, in bytes: {state.AtlasRepackChargedBytesAccepted:N0} " +
+                "(the charged loss of the accepted batches; the realised loss is this run's 'Realised' repack saving subtracted from the " +
+                "paired atlases-off run's, both printed in the Shared texture repack section; a run cannot know its own atlases-off figure)");
             sb.AppendLine($"Gate evaluations the charge flipped to rejected: {state.AtlasRepackChargeDecisionFlips:N0}");
             sb.AppendLine($"Rejected groups whose rejection hinged on the charge: {state.AtlasRepackChargeGroupsRejected:N0}");
             foreach (var line in state.AtlasRepackChargeLines.Take(200))

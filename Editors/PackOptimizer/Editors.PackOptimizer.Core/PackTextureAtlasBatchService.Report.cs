@@ -1194,6 +1194,19 @@ namespace Editors.PackOptimizer.Core
                 $"Source-texture sibling invariant violations after the value gate: " +
                 $"{state.SourceTextureSiblingInvariantViolations:N0} " +
                 $"(batches dropped {state.SourceTextureSiblingInvariantBatchesDropped:N0})");
+            if (state.SiblingPolicy == PackOptimizerSiblingPolicy.PartialPriced)
+            {
+                sb.AppendLine(
+                    $"Source-texture sibling policy: PartialPriced. Candidates freed from the sibling rule: " +
+                    $"{state.SourceTextureSiblingFreedKeys.Count:N0}, of which accepted by the value gate: " +
+                    $"{state.SourceTextureSiblingFreedAcceptedKeys.Count:N0}; closed groups left partially accepted: " +
+                    $"{state.SourceTextureSiblingPartialGroupsAccepted.Count:N0}");
+            }
+            else
+            {
+                sb.AppendLine("Source-texture sibling policy: AllOrNothing");
+            }
+
             sb.AppendLine($"Atlas batches generated: {state.AtlasBatchCount}");
             sb.AppendLine($"Texel-density downscale candidates: {state.TexelDensityScaledMeshes}");
             if (state.TexelDensityScaledMeshes != 0)
