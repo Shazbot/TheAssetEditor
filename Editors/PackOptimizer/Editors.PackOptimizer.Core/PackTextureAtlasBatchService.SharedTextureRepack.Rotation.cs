@@ -1,0 +1,100 @@
+namespace Editors.PackOptimizer.Core
+{
+    public sealed partial class PackTextureAtlasBatchService
+    {
+        // The result of the rotation candidate search of one page.
+        private sealed class SharedRepackRotatedLayout
+        {
+            public int Width { get; init; }
+            public int Height { get; init; }
+            public (int X, int Y)[] Positions { get; init; } = [];
+            // Per page chart (in page order): packed turned 90 degrees clockwise.
+            public bool[] Rotated { get; init; } = [];
+            // Null: the charts are packed as rectangles. Else their UNROTATED cell masks (page order); the
+            // footprint masks are these rotated where Rotated says so.
+            public List<SharedRepackMask>? SourceMasks { get; init; }
+        }
+
+        // Extra packing candidates for one page that may turn charts 90 degrees (chart.Tuple.MayRotate).
+        // Called after the page's unrotated rectangle and mask searches, on the same canvas basis:
+        // potWidth x potHeight is the power-of-two canvas the searches cut from and trim the page's trim
+        // rule. currentWidth x currentHeight is the page as the unrotated searches left it, cutBytes the
+        // page's byte cost. A candidate is returned only when at least one chart is turned AND its
+        // cut canvas costs strictly fewer bytes than the best so far (unrotated result or an earlier
+        // rotated candidate), so pages without a gain stay exactly as they were.
+        private static SharedRepackRotatedLayout? TryPackSharedRepackRotatedCandidate(
+            IReadOnlyList<SharedRepackChart> pageCharts,
+            int cell,
+            int potWidth,
+            int potHeight,
+            Func<int, int, (int Width, int Height)?> trim,
+            int currentWidth,
+            int currentHeight,
+            Func<int, int, long> cutBytes,
+            bool allowRectangles,
+            bool allowMasks)
+        {
+            if (SharedRepackRotationDisabled || pageCharts.Count < 2)
+                return null;
+
+            var mayRotate = pageCharts.Select(chart => chart.Tuple.MayRotate).ToArray();
+            if (!mayRotate.Contains(true))
+                return null;
+
+            var sizes = pageCharts.Select(chart => (chart.LayoutWidth, chart.LayoutHeight)).ToList();
+            SharedRepackRotatedLayout? best = null;
+            var bestWidth = currentWidth;
+            var bestHeight = currentHeight;
+            var bestBytes = cutBytes(currentWidth, currentHeight);
+
+            if (allowRectangles)
+            {
+                var rotated = new bool[sizes.Count];
+                if (SharedRepackRectPacker.TryPackMinimumTrimmedCanvas(
+                        sizes, cell, potWidth, potHeight, trim, SharedRepackTrimmedPackingWidths,
+                        new SharedRepackSimBudget(SharedRepackLayoutOperationBudget),
+                        out var width, out var height, out var positions, mayRotate, rotated) &&
+                    rotated.Contains(true) && cutBytes(width, height) < bestBytes)
+                {
+                    best = new SharedRepackRotatedLayout
+                    {
+                        Width = width, Height = height, Positions = positions, Rotated = rotated,
+                    };
+                    bestWidth = width;
+                    bestHeight = height;
+                    bestBytes = cutBytes(width, height);
+                }
+            }
+
+            if (allowMasks)
+            {
+                var masks = new List<SharedRepackMask>(pageCharts.Count);
+                var emptyCharts = 0;
+                foreach (var chart in pageCharts)
+                    masks.Add(BuildSharedRepackChartMask(chart, cell, ref emptyCharts));
+                var rotated = new bool[masks.Count];
+                if (SharedRepackMaskPacker.TryPackMinimumTrimmedCanvas(
+                        masks, cell, potWidth, potHeight, trim, SharedRepackTrimmedPackingWidths,
+                        (long)bestWidth * bestHeight, new SharedRepackSimBudget(SharedRepackMaskSimBudget),
+                        out var width, out var height, out var positions, mayRotate, rotated) &&
+                    rotated.Contains(true) && cutBytes(width, height) < bestBytes)
+                {
+                    best = new SharedRepackRotatedLayout
+                    {
+                        Width = width, Height = height, Positions = positions, Rotated = rotated, SourceMasks = masks,
+                    };
+                }
+            }
+
+            return best;
+        }
+
+        // The footprint mask of a page chart: its mask, turned when the chart is.
+        private static SharedRepackMask GetSharedRepackFootprintMask(SharedRepackMask source, bool rotated)
+            => rotated ? source.Rotate90() : source;
+
+        // Charts packed rotated on the pages.
+        private static int CountSharedRepackRotatedCharts(IEnumerable<SharedRepackPage> pages)
+            => pages.Sum(page => page.Charts.Count(chart => chart.Rotated));
+    }
+}

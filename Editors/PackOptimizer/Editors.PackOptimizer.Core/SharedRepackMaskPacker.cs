@@ -98,6 +98,26 @@ namespace Editors.PackOptimizer.Core
             return result;
         }
 
+        // The mask turned 90 degrees clockwise (SharedRepackRotation): cell (x, y) of this mask is cell
+        // (Height - 1 - y, x) of the result, which is Height wide and Width tall.
+        public SharedRepackMask Rotate90()
+        {
+            var rotated = new SharedRepackMask(Height, Width);
+            for (var y = 0; y < Height; y++)
+            {
+                for (var x = 0; x < Width; x++)
+                {
+                    if (Get(x, y))
+                    {
+                        var (rotatedX, rotatedY) = SharedRepackRotation.RotateTexel(x, y, Height);
+                        rotated.Set(rotatedX, rotatedY);
+                    }
+                }
+            }
+
+            return rotated;
+        }
+
         public static SharedRepackMask Filled(int width, int height)
         {
             var mask = new SharedRepackMask(width, height);
@@ -183,28 +203,58 @@ namespace Editors.PackOptimizer.Core
             out int right,
             out int bottom,
             int rule = FirstFit,
-            long areaLimit = 0)
+            long areaLimit = 0,
+            IReadOnlyList<SharedRepackMask?>? rotatedMasks = null,
+            bool[]? rotated = null)
         {
             positions = new (int X, int Y)[masks.Count];
             right = bottom = 0;
             var words = (width + 63) >> 6;
             var stride = words + 1;
             var canvas = new ulong[(height + 2) * stride];
-            var widest = masks.Count == 0 ? 0 : masks.Max(mask => mask.Width);
+            var widest = EffectiveWidest(masks, rotatedMasks);
             var shifted = new ulong[stride + 1];
             foreach (var index in OrderOf(masks, areas, mode))
             {
                 var mask = masks[index];
-                if (mask.Width > width || mask.Height > height)
+                var alternative = rotatedMasks?[index];
+                var fits = mask.Width <= width && mask.Height <= height;
+                var alternativeFits = alternative != null && alternative.Width <= width && alternative.Height <= height;
+                if (!fits && !alternativeFits)
                     return false;
 
-                if (!FindPosition(canvas, stride, mask, width, height, bottom, rule, budget, shifted, out var x, out var y))
+                int x = 0, y = 0, plainBottom = 0, plainContact = 0;
+                var found = fits && FindPosition(
+                    canvas, stride, mask, width, height, bottom, rule, budget, shifted, out x, out y, out plainBottom, out plainContact);
+                var useRotated = false;
+                if (alternativeFits && !(budget is { Exceeded: true }))
+                {
+                    if (FindPosition(
+                            canvas, stride, alternative!, width, height, bottom, rule, budget, shifted,
+                            out var rotatedX, out var rotatedY, out var rotatedBottom, out var rotatedContact))
+                    {
+                        // Ties prefer the unrotated mask.
+                        if (!found || rotatedBottom < plainBottom ||
+                            (rotatedBottom == plainBottom && rotatedContact > plainContact))
+                        {
+                            x = rotatedX;
+                            y = rotatedY;
+                            found = true;
+                            useRotated = true;
+                        }
+                    }
+                }
+
+                if (!found)
                     return false;
 
-                Place(canvas, stride, mask, x, y);
+                var placed = useRotated ? alternative! : mask;
+                Place(canvas, stride, placed, x, y);
                 positions[index] = (x, y);
-                right = Math.Max(right, x + mask.Width);
-                bottom = Math.Max(bottom, y + mask.Height);
+                if (rotated != null)
+                    rotated[index] = useRotated;
+                right = Math.Max(right, x + placed.Width);
+                bottom = Math.Max(bottom, y + placed.Height);
                 if (areaLimit > 0 && (long)Math.Max(right, widest) * bottom >= areaLimit)
                     return false;
             }
@@ -212,11 +262,26 @@ namespace Editors.PackOptimizer.Core
             return true;
         }
 
+        // The least width the used box can have: the widest mask, each at its narrower side when it may rotate.
+        private static int EffectiveWidest(IReadOnlyList<SharedRepackMask> masks, IReadOnlyList<SharedRepackMask?>? rotatedMasks)
+        {
+            var widest = 0;
+            for (var index = 0; index < masks.Count; index++)
+            {
+                var width = rotatedMasks?[index] != null ? Math.Min(masks[index].Width, masks[index].Height) : masks[index].Width;
+                widest = Math.Max(widest, width);
+            }
+
+            return widest;
+        }
+
         private static bool FindPosition(
             ulong[] canvas, int stride, SharedRepackMask mask, int width, int height, int bottom,
-            int rule, SharedRepackSimBudget? budget, ulong[] shifted, out int bestX, out int bestY)
+            int rule, SharedRepackSimBudget? budget, ulong[] shifted, out int bestX, out int bestY,
+            out int foundBottom, out int foundContact)
         {
             bestX = bestY = 0;
+            foundBottom = foundContact = 0;
             var found = false;
             int bestBottom = 0, bestContact = -1;
             // A row at or below the used bottom is empty, so nothing past it is better than it.
@@ -242,6 +307,9 @@ namespace Editors.PackOptimizer.Core
                     {
                         bestX = x;
                         bestY = y;
+                        foundBottom = newBottom;
+                        // Earlier (row, then column) is better: the score a rotated placement is compared by.
+                        foundContact = -(y * (width + 1) + x);
                         return true;
                     }
 
@@ -258,6 +326,8 @@ namespace Editors.PackOptimizer.Core
                 }
             }
 
+            foundBottom = bestBottom;
+            foundContact = bestContact;
             return found;
         }
 
@@ -359,7 +429,9 @@ namespace Editors.PackOptimizer.Core
             SharedRepackSimBudget? budget,
             out int trimmedWidth,
             out int trimmedHeight,
-            out (int X, int Y)[] positions)
+            out (int X, int Y)[] positions,
+            bool[]? mayRotate = null,
+            bool[]? rotated = null)
         {
             trimmedWidth = trimmedHeight = 0;
             positions = [];
@@ -368,16 +440,32 @@ namespace Editors.PackOptimizer.Core
 
             var gridHeight = canvasHeight / unit;
             var gridWidth = canvasWidth / unit;
-            var widest = masks.Max(mask => mask.Width);
-            if (widest > gridWidth || masks.Max(mask => mask.Height) > gridHeight)
+            if (masks.Max(mask => mask.Width) > gridWidth || masks.Max(mask => mask.Height) > gridHeight)
                 return false;
 
+            // Rotation: the rotated masks of the charts that may rotate (null entry = never).
+            SharedRepackMask?[]? alternatives = null;
+            if (mayRotate != null)
+            {
+                alternatives = masks.Select((mask, index) => mayRotate[index] ? mask.Rotate90() : null).ToArray();
+                if (alternatives.All(alternative => alternative == null))
+                    alternatives = null;
+            }
+
+            var widest = EffectiveWidest(masks, alternatives);
             var areas = masks.Select(mask => mask.Area()).ToArray();
             var widths = new SortedSet<int> { gridWidth };
             var span = gridWidth - widest;
             var steps = Math.Max(1, Math.Min(span, maximumWidths - 1));
             for (var step = 0; step <= steps; step++)
                 widths.Add(widest + (int)((long)span * step / steps));
+            if (alternatives != null)
+            {
+                // Narrow sides side by side: the width a column of rotated strips needs.
+                var narrow = masks.Select((mask, index) => alternatives[index] != null ? Math.Min(mask.Width, mask.Height) : mask.Width).Sum();
+                if (narrow >= widest && narrow <= gridWidth)
+                    widths.Add(narrow);
+            }
 
             var best = areaLimit;
             var found = false;
@@ -396,7 +484,8 @@ namespace Editors.PackOptimizer.Core
                     if (cap <= 0 || total > (long)width * cap)
                         continue;
                     var limit = (best - 1) / cellArea + 1;
-                    if (!TryPack(masks, areas, mode, width, cap, budget, out var trial, out var right, out var bottom, rule, limit))
+                    var trialRotated = alternatives == null ? null : new bool[masks.Count];
+                    if (!TryPack(masks, areas, mode, width, cap, budget, out var trial, out var right, out var bottom, rule, limit, alternatives, trialRotated))
                         continue;
                     if (trim(right * unit, bottom * unit) is not { } canvas)
                         continue;
@@ -409,6 +498,11 @@ namespace Editors.PackOptimizer.Core
                     trimmedWidth = canvas.Width;
                     trimmedHeight = canvas.Height;
                     positions = trial.Select(position => (position.X * unit, position.Y * unit)).ToArray();
+                    if (rotated != null)
+                    {
+                        for (var index = 0; index < rotated.Length; index++)
+                            rotated[index] = trialRotated != null && trialRotated[index];
+                    }
                 }
             }
 

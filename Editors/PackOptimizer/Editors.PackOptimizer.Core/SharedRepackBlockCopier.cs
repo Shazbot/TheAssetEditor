@@ -32,6 +32,9 @@ namespace Editors.PackOptimizer.Core
 
         /// <summary>The block is the source's own block, copied bit for bit.</summary>
         Copied = 7,
+
+        /// <summary>The block belongs to a rotated chart whose format cannot be rotated block for block (BC7, BC6H, ...): the encoder produced it from the rotated pixels.</summary>
+        RotatedEncode = 8,
     }
 
     /// <summary>Per-level, per-cause block counts of one generated sheet.</summary>
@@ -95,6 +98,7 @@ namespace Editors.PackOptimizer.Core
             SharedRepackBlockFate.BeyondSourceMips => "beyond the source's mips",
             SharedRepackBlockFate.FormatMismatch => "format mismatch",
             SharedRepackBlockFate.SourceUnavailable => "source unreadable",
+            SharedRepackBlockFate.RotatedEncode => "rotated chart re-encoded",
             _ => fate.ToString(),
         };
 
@@ -198,7 +202,8 @@ namespace Editors.PackOptimizer.Core
                 for (var bx = firstX; bx <= lastX; bx++)
                 {
                     ref var slot = ref fates[by * blocksWide + bx];
-                    if (fate > slot)
+                    // Copied is the strongest outcome (RotatedEncode is a cause for a block that is not copied).
+                    if (slot != SharedRepackBlockFate.Copied && fate > slot)
                         slot = fate;
                 }
             }
@@ -257,6 +262,95 @@ namespace Editors.PackOptimizer.Core
                 for (var bx = 0; bx < blocksWide; bx++)
                     fates[(destinationY / BlockEdge + by) * destinationBlocksWide + destinationX / BlockEdge + bx] = SharedRepackBlockFate.Copied;
                 copied += blocksWide;
+            }
+
+            return copied;
+        }
+
+        /// <summary>
+        /// Rotates the blocks wholly inside the source crop (clockwise, see <see cref="SharedRepackRotation"/>)
+        /// into the sheet. The source rectangle is (sourceX, sourceY, width, height) at the level; its rotated
+        /// footprint on the sheet is height wide and width tall with its top-left corner at
+        /// (destinationX, destinationY). The crop must start on the 4x4 grid in the source, the footprint's
+        /// top edge and RIGHT edge on the grid on the sheet (the block rows of the source become block
+        /// columns counted from the right). Formats that cannot be rotated block for block mark their
+        /// footprint <see cref="SharedRepackBlockFate.RotatedEncode"/> and copy nothing. Each copied block is
+        /// rotated back and compared with its source block; a difference counts in verifyFailures.
+        /// </summary>
+        public static int CopyRectangleRotated(
+            string format,
+            ReadOnlySpan<byte> sourceLevel,
+            int sourceBlocksWide,
+            int sourceBlocksHigh,
+            Span<byte> destinationLevel,
+            int destinationBlocksWide,
+            int destinationBlocksHigh,
+            int bytesPerBlock,
+            int sourceX,
+            int sourceY,
+            int destinationX,
+            int destinationY,
+            int width,
+            int height,
+            Span<SharedRepackBlockFate> fates,
+            ref int verifyFailures)
+        {
+            if (width <= 0 || height <= 0)
+                return 0;
+
+            if (!SharedRepackRotation.SupportsBlockRotation(format))
+            {
+                Mark(fates, destinationBlocksWide, destinationBlocksHigh, destinationX, destinationY, height, width, SharedRepackBlockFate.RotatedEncode);
+                return 0;
+            }
+
+            var aligned = sourceX % BlockEdge == 0 && sourceY % BlockEdge == 0 &&
+                          (destinationX + height) % BlockEdge == 0 && destinationY % BlockEdge == 0 &&
+                          sourceX >= 0 && sourceY >= 0 && destinationX >= 0 && destinationY >= 0;
+            Mark(fates, destinationBlocksWide, destinationBlocksHigh, destinationX, destinationY, height, width,
+                aligned ? SharedRepackBlockFate.Partial : SharedRepackBlockFate.Misaligned);
+            if (!aligned)
+                return 0;
+
+            var copied = 0;
+            var rightBlock = (destinationX + height) / BlockEdge;
+            Span<byte> back = stackalloc byte[16];
+            for (var sourceRow = 0; sourceRow < height / BlockEdge; sourceRow++)
+            {
+                for (var sourceColumn = 0; sourceColumn < width / BlockEdge; sourceColumn++)
+                {
+                    var fromColumn = sourceX / BlockEdge + sourceColumn;
+                    var fromRow = sourceY / BlockEdge + sourceRow;
+                    var toColumn = rightBlock - 1 - sourceRow;
+                    var toRow = destinationY / BlockEdge + sourceColumn;
+                    if (fromColumn >= sourceBlocksWide || fromRow >= sourceBlocksHigh ||
+                        toColumn < 0 || toColumn >= destinationBlocksWide || toRow >= destinationBlocksHigh)
+                    {
+                        continue;
+                    }
+
+                    var from = ((long)fromRow * sourceBlocksWide + fromColumn) * bytesPerBlock;
+                    var to = ((long)toRow * destinationBlocksWide + toColumn) * bytesPerBlock;
+                    if (from + bytesPerBlock > sourceLevel.Length || to + bytesPerBlock > destinationLevel.Length)
+                        continue;
+
+                    var block = sourceLevel.Slice((int)from, bytesPerBlock);
+                    var target = destinationLevel.Slice((int)to, bytesPerBlock);
+                    SharedRepackRotation.RotateBlock(format, block, target);
+                    // Three more quarter turns bring the block back: it must equal the source block.
+                    Span<byte> turn = stackalloc byte[16];
+                    target.CopyTo(turn);
+                    for (var pass = 0; pass < 3; pass++)
+                    {
+                        SharedRepackRotation.RotateBlock(format, turn[..bytesPerBlock], back[..bytesPerBlock]);
+                        back[..bytesPerBlock].CopyTo(turn);
+                    }
+
+                    if (!turn[..bytesPerBlock].SequenceEqual(block))
+                        verifyFailures++;
+                    fates[toRow * destinationBlocksWide + toColumn] = SharedRepackBlockFate.Copied;
+                    copied++;
+                }
             }
 
             return copied;
@@ -437,7 +531,8 @@ namespace Editors.PackOptimizer.Core
             int levelWidth,
             int levelHeight,
             out bool partialEdge,
-            long[]? differenceHistogram = null)
+            long[]? differenceHistogram = null,
+            bool rotated = false)
         {
             partialEdge = false;
             if (shiftX != 0 || shiftY != 0)
@@ -445,6 +540,10 @@ namespace Editors.PackOptimizer.Core
 
             var mask = (1 << level) - 1;
             if (((sourceX | sourceY | destinationX | destinationY) & mask) != 0 || destinationX < 0 || destinationY < 0)
+                return SharedRepackMipSeed.NonIntegerPosition;
+            // A rotated rectangle (destination = the top-left of its footprint, height wide and width tall)
+            // maps whole level texels to whole level texels only when both sizes are.
+            if (rotated && ((width | height) & mask) != 0)
                 return SharedRepackMipSeed.NonIntegerPosition;
 
             var wide = width >> level;
@@ -459,6 +558,35 @@ namespace Editors.PackOptimizer.Core
             var sy = sourceY >> level;
             var dx = destinationX >> level;
             var dy = destinationY >> level;
+            if (rotated)
+            {
+                // Source texel (x, y) of the wide x high rectangle lands at (high - 1 - y, x) of the footprint.
+                for (var y = 0; y < high; y++)
+                {
+                    var row = Math.Clamp(sy + y, 0, sourceHeight - 1);
+                    for (var x = 0; x < wide; x++)
+                    {
+                        var (turnedX, turnedY) = SharedRepackRotation.RotateTexel(x, y, high);
+                        if (dx + turnedX >= levelWidth || dy + turnedY >= levelHeight)
+                            continue;
+                        var column = Math.Clamp(sx + x, 0, sourceWidth - 1);
+                        var from = (row * sourceWidth + column) * 4;
+                        var to = ((dy + turnedY) * levelWidth + dx + turnedX) * 4;
+                        if (differenceHistogram != null)
+                        {
+                            var difference = 0;
+                            for (var channel = 0; channel < 4; channel++)
+                                difference = Math.Max(difference, Math.Abs(bgra[from + channel] - pixels[to + channel]));
+                            differenceHistogram[difference]++;
+                        }
+
+                        Buffer.BlockCopy(bgra, from, pixels, to, 4);
+                    }
+                }
+
+                return SharedRepackMipSeed.SourceMip;
+            }
+
             wide = Math.Min(wide, levelWidth - dx);
             high = Math.Min(high, levelHeight - dy);
             partialEdge = ((width | height) & mask) != 0;

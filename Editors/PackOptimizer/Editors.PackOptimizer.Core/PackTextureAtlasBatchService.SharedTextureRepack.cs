@@ -447,6 +447,11 @@ namespace Editors.PackOptimizer.Core
             // (material, slot) pairs ignored because the material's shader never binds the slot.
             public HashSet<(string Material, string Slot)> UnreadSlots { get; } = [];
             public bool DirectEmbeddedMaterial { get; set; }
+            // Why charts of this part must not be packed rotated (null = they may): a denied shader, direction
+            // data or dissolve/blood scale compensation that assumes the authored axes (see SharedRepackRotationDeniedShaders).
+            public string? RotationBlocked { get; set; }
+            // A bound material's shader was examined (a part without one, e.g. a direct embedded material, never rotates).
+            public bool RotationChecked { get; set; }
             public ModelMaterialEnum? EmbeddedMaterialType { get; set; }
             public Dictionary<TextureType, string> EmbeddedTextures { get; } = [];
             public HashSet<string> DirectConsumers { get; } = new(StringComparer.OrdinalIgnoreCase);
@@ -497,12 +502,20 @@ namespace Editors.PackOptimizer.Core
             public int LayoutHeight { get; set; }
             public int PackX { get; set; }
             public int PackY { get; set; }
+            // Packed turned 90 degrees clockwise (SharedRepackRotation): its footprint on the page is
+            // LayoutHeight wide and LayoutWidth tall, its texels (values unchanged) sit at the rotated places.
+            public bool Rotated { get; set; }
+            public int PackedWidth => Rotated ? LayoutHeight : LayoutWidth;
+            public int PackedHeight => Rotated ? LayoutWidth : LayoutHeight;
             public SharedRepackPage? Page { get; set; }
             // A tight piece (one 8-connected component of touched cells) rather than a merged chart:
             // the id of the merged chart it was part of (its pieces always share a cluster, so they
             // land on one page), else -1.
             public bool Piece { get; init; }
             public int MergedId { get; init; } = -1;
+            // Island pieces only: the touched cells (indices into the tuple's grid) of the piece. The
+            // tuple's CellChart cannot hold them (island pieces overlap in cell space).
+            public int[]? OwnCells { get; set; }
             public string Label => Piece ? $"{Tuple.Index}.p{Id}" : $"{Tuple.Index}.{Id}";
         }
 
@@ -527,6 +540,31 @@ namespace Editors.PackOptimizer.Core
             public bool EmissiveCompensation => CopySlots.Contains(SharedRepackEmissiveDistortionSlot);
             public bool FlowCompensation => Parts.Any(part => part.FlowCompensationMaterials.Count != 0);
             public bool RequiresEqualAxisScale => EmissiveCompensation || FlowCompensation;
+            // Charts of this tuple may be packed turned 90 degrees: the texels keep their values and the UVs
+            // are remapped, which is exact for the weighted/character shaders (no UV derivatives, per-vertex
+            // tangent frame). Not for compensated materials (emissive, flow, dissolve scale), direction data,
+            // non-square references (the blood scale would stretch), unequal slot exponents (the axes swap)
+            // or shaders in SharedRepackRotationDeniedShaders.
+            public bool MayRotate => RotationBlockedReason == null;
+            public string? RotationBlockedReason
+            {
+                get
+                {
+                    if (SharedRepackRotationDisabled)
+                        return "rotation is disabled";
+                    if (RequiresEqualAxisScale)
+                        return "emissive or flow compensation";
+                    if (ReferenceWidth != ReferenceHeight)
+                        return "non-square reference texture";
+                    if (Slots.Keys.Concat(CopySlots).Any(IsSharedRepackDirectionSlot))
+                        return "direction-encoding slot";
+                    if (SourceExponent.Values.Any(exponent => exponent.X != exponent.Y))
+                        return "unequal slot exponents";
+                    if (Parts.Any(part => !part.RotationChecked))
+                        return "shader unknown";
+                    return Parts.Select(part => part.RotationBlocked).FirstOrDefault(reason => reason != null);
+                }
+            }
             // The textures this tuple replaces (its slots minus the copied ones).
             public IEnumerable<string> MemberTextures
                 => Slots.Where(pair => !CopySlots.Contains(pair.Key)).Select(pair => pair.Value);
@@ -572,6 +610,16 @@ namespace Editors.PackOptimizer.Core
             public string? TightInconsistent { get; set; }
             // The active layout is the tight one.
             public bool Tight { get; set; }
+            // Island pieces (SharedRepackIslandAlt): one alternative per join rule (any shared cell, overlap),
+            // null when the tuple has none. The merged layout (MergedCharts...) is the base they switch from.
+            public SharedRepackIslandAlt?[] IslandAlts { get; } = new SharedRepackIslandAlt?[2];
+
+            // The pack-size gate refused island layouts for this tuple's group.
+            public bool IslandBlocked { get; set; }
+            // The island alternatives were built (lazily, for the groups that get to try them).
+            public bool IslandBuilt { get; set; }
+            // Which layout is active.
+            public SharedRepackLayoutKind Layout { get; set; } = SharedRepackLayoutKind.Merged;
             // Tuples with the same signature can share one layout: same slots, formats,
             // colour spaces and per-slot size ratios, so no slot is ever resampled.
             public string GroupKey { get; set; } = string.Empty;
@@ -583,6 +631,18 @@ namespace Editors.PackOptimizer.Core
             // Why this tuple is left untouched (null = included).
             public string? Excluded { get; set; }
         }
+
+        private enum SharedRepackLayoutKind
+        {
+            Merged = 0,
+            Tight = 1,
+            IslandAnyCell = 2,
+            IslandOverlap = 3,
+        }
+
+        // An island-piece layout of one tuple: the pieces, the (approximate: first owner) cell map and,
+        // per part (in tuple.Parts order), the piece of every vertex.
+        private sealed record SharedRepackIslandAlt(List<SharedRepackChart> Charts, int[] CellChart, List<int[]> PartVertexChart);
 
         private sealed class SharedRepackSlotOutput
         {
@@ -764,6 +824,8 @@ namespace Editors.PackOptimizer.Core
         // and the best split into several smaller pages that was tried.
         private sealed class SharedRepackSplitInfo
         {
+            // Charts packed turned 90 degrees on the pages of this layout.
+            public int RotatedCharts { get; set; }
             public int Clusters { get; set; }
             public bool OneCluster { get; set; }
             public bool Applied { get; set; }
@@ -787,6 +849,19 @@ namespace Editors.PackOptimizer.Core
             public bool TightTried { get; set; }
             public bool TightUsed { get; set; }
             public bool TightInconsistent { get; set; }
+            // Island pieces: one piece per mesh UV island (Tried: some tuple had an alternative; Used: the
+            // pages of the best join rule hold fewer bytes than the layout that would have been used).
+            public bool IslandTried { get; set; }
+            public bool IslandUsed { get; set; }
+            public string IslandRule { get; set; } = string.Empty;
+            public int IslandPieces { get; set; }
+            public int IslandBaselineCharts { get; set; }
+            // Page bytes of the best layout without islands (under the chosen padding), and whether the group
+            // only reaches the group minimum with the islands.
+            public long IslandBaselineBytes { get; set; }
+            public bool IslandLifted { get; set; }
+            public string? IslandRejectedNote { get; set; }
+            public long IslandSavedBytes { get; set; }
             public int TightPieces { get; set; }
             public int TightMergedCharts { get; set; }
             public long TightSavedBytes { get; set; }
@@ -795,6 +870,8 @@ namespace Editors.PackOptimizer.Core
             public string PaddingVariant { get; set; } = "baseline";
             public long PaddingBaselineBytes { get; set; }
             public long PaddingSavedBytes { get; set; }
+            // Pages whose canvas was cut on another power-of-two shape than the squarest one, as "WxH instead of AxB".
+            public List<string> CanvasBasisNotes { get; } = [];
         }
 
         private sealed class SharedRepackSetPlan
@@ -1167,6 +1244,10 @@ namespace Editors.PackOptimizer.Core
             public int DroppedByClosure { get; set; }
             public int NotBuildable { get; set; }
             public int FailedActualBytes { get; set; }
+            // Island layouts the pack-size gate refused (key = set|group, value = bytes the pack would have
+            // grown by); the group or set keeps its other layout, or stays untouched.
+            public Dictionary<string, long> IslandRejectedGroups { get; } = new(StringComparer.Ordinal);
+            public Dictionary<string, long> IslandRejectedSets { get; } = new(StringComparer.Ordinal);
             public int FailedPixelCheck { get; set; }
             public int PaddingPixelRetryAttempts { get; set; }
             // Tuples excluded because a planned size broke the sizing invariant (should stay 0).
@@ -4500,6 +4581,42 @@ namespace Editors.PackOptimizer.Core
             return true;
         }
 
+        // Embedded RMV2 material types whose shaders may get rotated charts (no UV derivatives). Embedded
+        // materials carry no parameters here, so the blood and dissolve scale checks do not apply to them.
+        internal static bool IsSharedRepackRotationAllowedEmbeddedType(ModelMaterialEnum type)
+            => type is ModelMaterialEnum.weighted or ModelMaterialEnum.weighted_skin or ModelMaterialEnum.default_type or
+                ModelMaterialEnum.standard_simple or ModelMaterialEnum.weighted_cloth or ModelMaterialEnum.cloth or
+                ModelMaterialEnum.weighted_unlit or ModelMaterialEnum.unlit;
+
+        // Null when a material's charts may be packed rotated, else why not (shader denied, direction data,
+        // dissolve or anisotropic blood scale compensation).
+        private static string? GetSharedRepackRotationBlock(VanillaCoverageMaterial info)
+        {
+            if (IsSharedRepackRotationDeniedShader(info.Shader))
+{
+                var name = GetSharedRepackShaderName(info.Shader);
+                return name.Length == 0 ? "unknown shader" : $"shader {name} is denied";
+            }
+            if (info.Textures.Any(item => IsSharedRepackDirectionSlot(item.Slot) ||
+                                          item.Slot.Contains("dissolve", StringComparison.OrdinalIgnoreCase)))
+            {
+                return "direction or dissolve slot";
+            }
+
+            if (info.Parameters != null)
+            {
+                if (info.Parameters.ContainsKey(SharedRepackDissolveScaleParameter))
+                    return "dissolve scale compensation";
+                if (info.Parameters.TryGetValue(SharedRepackBloodScaleParameter, out var blood) &&
+                    TryParseSharedRepackFloats(blood, 2, out var values) && values[0] != values[1])
+                {
+                    return "anisotropic blood scale";
+                }
+            }
+
+            return null;
+        }
+
         private static SharedRepackPart CreateSharedRepackPart(
             BatchState state,
             VanillaTextureCoverageResult coverage,
@@ -4550,6 +4667,8 @@ namespace Editors.PackOptimizer.Core
                 // This material's slot -> texture map (the part's Slots are chosen among them below).
                 var map = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                 part.MaterialSlots[material] = map;
+                part.RotationBlocked ??= GetSharedRepackRotationBlock(info);
+                part.RotationChecked = true;
                 var emissiveMode = GetSharedRepackEmissiveMode(info);
                 part.EmissiveModes[material] = emissiveMode;
                 var emissiveReason = GetSharedRepackEmissiveReason(info);
@@ -4709,6 +4828,10 @@ namespace Editors.PackOptimizer.Core
                 else
                 {
                     part.EmbeddedMaterialType = embedded.MaterialId;
+                    // The RMV2 material type names the shader family: only these are known to be derivative-free.
+                    part.RotationChecked = true;
+                    if (!IsSharedRepackRotationAllowedEmbeddedType(embedded.MaterialId))
+                        part.RotationBlocked ??= $"embedded material type {embedded.MaterialId} is denied";
                     if (!IsSharedRepackVerifiedEmbeddedType(embedded.MaterialId))
                     {
                         part.Reason ??= $"{SharedRepackReasonEmbeddedTypePrefix}{embedded.MaterialId} is not verified (only weighted and default_type are)";
@@ -6275,6 +6398,9 @@ namespace Editors.PackOptimizer.Core
                     BuildSharedRepackTightPieces(
                         tuple, grid, boxes, label, component => chartOfRoot[Find(component)]);
                 }
+
+                // The island alternatives are built later, for the groups that get to try them
+                // (ShouldTrySharedRepackIslands).
             }
 
             return tuples;
@@ -6445,24 +6571,151 @@ namespace Editors.PackOptimizer.Core
 
         // Switches the tuples that have a tight alternative between their merged charts and pieces. The
         // other tuples (no merged component, nothing to switch) keep their charts.
-        private static void ActivateSharedRepackLayout(IEnumerable<SharedRepackTuple> tuples, bool tight)
+        private static void ActivateSharedRepackLayout(IEnumerable<SharedRepackTuple> tuples, SharedRepackLayoutKind kind)
         {
             foreach (var tuple in tuples)
             {
-                if (tuple.TightCharts == null || tuple.MergedCharts == null)
+                if (tuple.MergedCharts == null)
                     continue;
 
-                tuple.Tight = tight;
-                tuple.Charts = tight ? tuple.TightCharts : tuple.MergedCharts;
-                tuple.CellChart = tight ? tuple.TightCellChart! : tuple.MergedCellChart!;
-                foreach (var part in tuple.Parts)
-                    part.VertexChart = (tight ? part.TightVertexChart : part.MergedVertexChart) ?? part.VertexChart;
+                // A tuple without the requested alternative keeps its merged charts.
+                var effective = kind;
+                if (kind == SharedRepackLayoutKind.Tight && tuple.TightCharts == null ||
+                    kind == SharedRepackLayoutKind.IslandAnyCell && tuple.IslandAlts[0] == null ||
+                    kind == SharedRepackLayoutKind.IslandOverlap && tuple.IslandAlts[1] == null)
+                {
+                    effective = SharedRepackLayoutKind.Merged;
+                }
+
+                tuple.Layout = effective;
+                tuple.Tight = effective == SharedRepackLayoutKind.Tight;
+                switch (effective)
+                {
+                    case SharedRepackLayoutKind.Tight:
+                        tuple.Charts = tuple.TightCharts!;
+                        tuple.CellChart = tuple.TightCellChart!;
+                        foreach (var part in tuple.Parts)
+                            part.VertexChart = part.TightVertexChart ?? part.VertexChart;
+                        break;
+                    case SharedRepackLayoutKind.IslandAnyCell:
+                    case SharedRepackLayoutKind.IslandOverlap:
+                        var alt = tuple.IslandAlts[effective == SharedRepackLayoutKind.IslandAnyCell ? 0 : 1]!;
+                        tuple.Charts = alt.Charts;
+                        tuple.CellChart = alt.CellChart;
+                        for (var index = 0; index < tuple.Parts.Count; index++)
+                            tuple.Parts[index].VertexChart = alt.PartVertexChart[index];
+                        break;
+                    default:
+                        tuple.Charts = tuple.MergedCharts;
+                        tuple.CellChart = tuple.MergedCellChart!;
+                        foreach (var part in tuple.Parts)
+                            part.VertexChart = part.MergedVertexChart ?? part.VertexChart;
+                        break;
+                }
             }
         }
 
-        // Both layouts of a tuple (a page reset must reach the inactive one too).
+        // Test hook: no island pieces are built (the layouts of an earlier output version).
+        private static bool SharedRepackIslandPiecesDisabled;
+
+        // Island pieces of a tuple for both join rules (any shared cell, overlap). Skipped (null) for a rule
+        // whose layout exceeds the chart limit or does not give every used vertex a piece.
+        private static void BuildSharedRepackIslandAlts(SharedRepackTuple tuple)
+        {
+            if (tuple.IslandBuilt)
+                return;
+
+            tuple.IslandBuilt = true;
+            if (SharedRepackIslandPiecesDisabled || tuple.Parts.Any(part => part.Model == null))
+                return;
+
+            for (var rule = 0; rule < 2; rule++)
+            {
+                tuple.IslandAlts[rule] = null;
+                var layout = BuildSharedRepackIslandPieces(
+                    tuple, true, rule == 0 ? 0 : SharedRepackIslandOverlapThreshold, SharedRepackMaximumCharts);
+                if (layout == null || layout.Pieces.Count == 0)
+                    continue;
+
+                var consistent = true;
+                for (var index = 0; index < tuple.Parts.Count && consistent; index++)
+                {
+                    var part = tuple.Parts[index];
+                    var table = layout.VertexPiece[index];
+                    consistent = table.Length == part.Used.Length;
+                    for (var vertex = 0; vertex < table.Length && consistent; vertex++)
+                    {
+                        if (part.Used[vertex] && (table[vertex] < 0 || table[vertex] >= layout.Pieces.Count))
+                            consistent = false;
+                    }
+                }
+
+                if (!consistent)
+                    continue;
+
+                var cellChart = new int[tuple.GridX * tuple.GridY];
+                Array.Fill(cellChart, -1);
+                foreach (var piece in layout.Pieces)
+                {
+                    foreach (var cell in piece.OwnCells!)
+                    {
+                        if (cellChart[cell] < 0)
+                            cellChart[cell] = piece.Id;
+                    }
+                }
+
+                if (tuple.MergedCharts == null)
+                {
+                    tuple.MergedCharts = tuple.Charts;
+                    tuple.MergedCellChart = tuple.CellChart;
+                    foreach (var part in tuple.Parts)
+                        part.MergedVertexChart = part.VertexChart;
+                }
+
+                tuple.IslandAlts[rule] = new SharedRepackIslandAlt(layout.Pieces, cellChart, layout.VertexPiece);
+            }
+        }
+
+        // The geometry of a layout as sorted (box, cell hash) entries, to tell layouts that pack identically
+        // apart from ones that do not.
+        private static string GetSharedRepackLayoutSignature(
+            SharedRepackTuple tuple,
+            List<SharedRepackChart> charts,
+            int[] cellChart)
+        {
+            var entries = new List<string>(charts.Count);
+            foreach (var chart in charts)
+            {
+                var hash = 17L;
+                if (chart.OwnCells != null)
+                {
+                    foreach (var cell in chart.OwnCells)
+                        hash = unchecked(hash * 31 + cell);
+                }
+                else if (cellChart.Length == tuple.GridX * tuple.GridY)
+                {
+                    for (var y = chart.CellY0; y <= chart.CellY1; y++)
+                    {
+                        for (var x = chart.CellX0; x <= chart.CellX1; x++)
+                        {
+                            var cell = y * tuple.GridX + x;
+                            if (cellChart[cell] == chart.Id)
+                                hash = unchecked(hash * 31 + cell);
+                        }
+                    }
+                }
+
+                entries.Add($"{chart.CellX0},{chart.CellY0},{chart.CellX1},{chart.CellY1},{hash}");
+            }
+
+            entries.Sort(StringComparer.Ordinal);
+            return string.Join(";", entries);
+        }
+
+        // Every layout of a tuple (a page reset must reach the inactive ones too).
         private static IEnumerable<SharedRepackChart> EnumerateAllSharedRepackCharts(SharedRepackTuple tuple)
-            => tuple.Charts.Concat(tuple.MergedCharts ?? []).Concat(tuple.TightCharts ?? []);
+            => tuple.Charts.Concat(tuple.MergedCharts ?? []).Concat(tuple.TightCharts ?? [])
+                .Concat(tuple.IslandAlts.Where(alt => alt != null).SelectMany(alt => alt!.Charts));
 
         // The chart that holds a tile-local point: the cell it falls in, else its neighbours.
         private static int FindSharedRepackChart(SharedRepackTuple tuple, double u, double v)
@@ -6702,6 +6955,40 @@ namespace Editors.PackOptimizer.Core
                     var pages = PackSharedRepackGroup(
                         nameRigid, identity, groupTuples, maximumSide, plan.Pages.Count, result.MinimumGroupSavingBytes,
                         out var split, out var excludeTuple, out var excludeReason);
+                    // Pack-size gate: a group that only reaches the group minimum with its island layout must not
+                    // grow the pack: its pages against the pack-owned originals it removes (vanilla and other
+                    // packs' originals stay). Otherwise it is packed again without islands.
+                    string? islandRejected = null;
+                    if (excludeTuple == null && split.IslandUsed && !split.IslandLifted)
+                    {
+                        var gateTextures = groupTuples.SelectMany(tuple => tuple.AllMemberTextures)
+                            .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+                        var gateBefore = gateTextures.Sum(texture => entryOf[texture].Layout!.ChainBytes);
+                        var gateAfter = pages.Sum(page => page.BytesAfter);
+                        if (gateBefore - gateAfter >= result.MinimumGroupSavingBytes &&
+                            gateBefore - split.IslandBaselineBytes < result.MinimumGroupSavingBytes)
+                        {
+                            var ownedBytes = gateTextures.Where(texture => entryOf[texture].IsOwned)
+                                .Sum(texture => entryOf[texture].Layout!.ChainBytes);
+                            var growth = gateAfter - ownedBytes;
+                            if (growth > 0)
+                            {
+                                foreach (var tuple in groupTuples)
+                                    tuple.IslandBlocked = true;
+                                result.IslandRejectedGroups[label + "|" + group.Key] = growth;
+                                islandRejected = $"[island pieces rejected: the group is built only with them and the pack would " +
+                                                 $"grow by {growth:N0} bytes (pages {gateAfter:N0}, pack-owned originals removed {ownedBytes:N0})]";
+                                pages = PackSharedRepackGroup(
+                                    nameRigid, identity, groupTuples, maximumSide, plan.Pages.Count, result.MinimumGroupSavingBytes,
+                                    out split, out excludeTuple, out excludeReason);
+                            }
+                            else
+                            {
+                                split.IslandLifted = true;
+                            }
+                        }
+                    }
+
                     if (excludeTuple == null && merge.MergeLayouts && !SharedRepackForeignVariantPagesFit(pages, entryOf))
                     {
                         // The merged page holds the crops of every chart of the merged tuples, so a foreign
@@ -6788,6 +7075,20 @@ namespace Editors.PackOptimizer.Core
                     {
                         info.Status += " [tight pieces not used: internal inconsistency, merged charts kept]";
                     }
+
+                    if (split.IslandUsed)
+                    {
+                        info.Status += $" [island pieces ({split.IslandRule}): {split.IslandPieces:N0} piece(s) instead of " +
+                                       $"{split.IslandBaselineCharts:N0}, pages {FormatSignedBytes(-split.IslandSavedBytes)} bytes]";
+                    }
+
+                    if (islandRejected != null)
+                        info.Status += " " + islandRejected;
+                    foreach (var basisNote in split.CanvasBasisNotes)
+                        info.Status += $" [canvas basis {basisNote}]";
+                    var rotatedCharts = CountSharedRepackRotatedCharts(pages);
+                    if (rotatedCharts > 0)
+                        info.Status += $" [rotated {rotatedCharts:N0} chart(s)]";
                     info.Status += $" [padding: {split.PaddingVariant}; saves {split.PaddingSavedBytes:N0} bytes vs P0]";
                     if (newlyBuilt)
                         info.Status += " [built only after reduced padding]";
@@ -6833,7 +7134,8 @@ namespace Editors.PackOptimizer.Core
                                       $"({before:N0} -> {after:N0} bytes) [{info.Sizes}]{splitNote}"
                                 : $"its layout group saves {FormatSignedBytes(before - after)} bytes " +
                                   $"({before:N0} -> {after:N0}, chart coverage {chartCoverage:P0}), below the " +
-                                  $"{result.MinimumGroupSavingBytes:N0}-byte group minimum [{info.Sizes}]{splitNote}";
+                                  $"{result.MinimumGroupSavingBytes:N0}-byte group minimum [{info.Sizes}]{splitNote}" +
+                                  (islandRejected == null ? string.Empty : " " + islandRejected);
                         }
 
                         gated = true;
@@ -6942,6 +7244,45 @@ namespace Editors.PackOptimizer.Core
                 return null;
             }
 
+            // Pack-size gate for a set that only passes the set minimum with island layouts: without them it
+            // would not be built, so it must not grow the pack: new pages and rigid clones against the
+            // pack-owned originals it replaces (vanilla and other packs' originals stay).
+            var islandSplits = plan.Groups
+                .Where(info => plan.Splits.ContainsKey(info.GroupKey))
+                .Select(info => (Info: info, Split: plan.Splits[info.GroupKey]))
+                .ToList();
+            // A set with a group that islands lifted over the group minimum (that group may also have pulled
+            // in neighbours that only build next to it) is judged as a whole.
+            if (islandSplits.Any(item => item.Split.IslandLifted))
+            {
+                {
+                    var ownedReplaced = plan.Replaced.Where(pair => plan.ReplacedOwned[pair.Key]).Sum(pair => pair.Value);
+                    long cloneBytes = 0;
+                    foreach (var rigid in merge.Rigids.Where(item => item.ClonePath is { Length: > 0 } && item.Rigid != null))
+                    {
+                        try
+                        {
+                            cloneBytes += ModelFactory.Create().Save(rigid.Rigid!, validateByReloading: false, logProgress: false).Length;
+                        }
+                        catch (Exception ex) when (ex is not OperationCanceledException)
+                        {
+                            cloneBytes += 1L << 20;
+                        }
+                    }
+
+                    var growth = newBytes + cloneBytes - ownedReplaced;
+                    if (growth > 0)
+                    {
+                        result.IslandRejectedSets[label + "|" + string.Join(",", plan.Groups.Select(info => info.GroupKey).Take(3))] = growth;
+                        failure = $"island pieces rejected: the set reaches the {result.MinimumSavingBytes:N0}-byte " +
+                                  $"threshold only with them and the pack would grow by {growth:N0} bytes (new pages " +
+                                  $"{newBytes:N0} + rigid clones {cloneBytes:N0} - pack-owned originals removed {ownedReplaced:N0})";
+                        failureBucket = "bytes";
+                        return null;
+                    }
+                }
+            }
+
             // Materials and WSModel repoints per page.
             var reserved = new HashSet<string>(state.SharedRepackMaterialPaths, StringComparer.OrdinalIgnoreCase);
             foreach (var page in plan.Pages)
@@ -7005,7 +7346,7 @@ namespace Editors.PackOptimizer.Core
                 {
                     entries.Add(
                         $"{head}|{chart.X0},{chart.Y0},{chart.Width},{chart.Height}|{chart.LayoutWidth}x{chart.LayoutHeight}" +
-                        $"@{chart.PackX},{chart.PackY}" +
+                        $"@{chart.PackX},{chart.PackY}" + (chart.Rotated ? "|rot90" : string.Empty) +
                         (page.ChartMasks.TryGetValue(chart, out var chartMask) ? $"|mask {chartMask.Hash():x16}" : string.Empty));
                 }
             }
@@ -7166,6 +7507,25 @@ namespace Editors.PackOptimizer.Core
             var saved = bestVariant?.Name == "baseline" || baselineBytes == 0
                 ? 0
                 : Math.Max(0, baselineBytes - selectedBytes);
+
+            // Island layouts are tried for the chosen padding only, and only when they can plausibly win.
+            if (selected.ExcludeTuple == null && selected.Pages.Count != 0 &&
+                ShouldTrySharedRepackIslands(groupTuples, selected.Pages))
+            {
+                ActivateSharedRepackPadding(groupTuples, chosen);
+                var islandRun = PackSharedRepackIslandStage(
+                    nameRigid, identity, groupTuples, maximumSide, firstPageNumber, minimumGroupSaving, selected);
+                islandRun.Split.PaddingVariant = chosen.Name;
+                if (islandRun.ExcludeTuple == null && islandRun.Pages.Count != 0)
+                {
+                    selected = islandRun;
+                }
+                else
+                {
+                    selected = PackSharedRepackGroupVariantAfterPaddingActivation(
+                        nameRigid, identity, groupTuples, maximumSide, firstPageNumber, minimumGroupSaving, chosen);
+                }
+            }
             selected.Split.PaddingVariant = chosen.Name;
             selected.Split.PaddingBaselineBytes = baselineBytes;
             selected.Split.PaddingSavedBytes = saved;
@@ -7265,12 +7625,15 @@ namespace Editors.PackOptimizer.Core
             int firstPageNumber,
             long minimumGroupSaving)
         {
-            ActivateSharedRepackLayout(groupTuples, false);
+            ActivateSharedRepackLayout(groupTuples, SharedRepackLayoutKind.Merged);
             var mergedPages = PackSharedRepackGroupLayout(
                 nameRigid, identity, groupTuples, maximumSide, firstPageNumber, minimumGroupSaving,
                 out var mergedSplit, out var mergedExclude, out var mergedReason);
-            if (mergedExclude != null || groupTuples.All(tuple => tuple.TightCharts == null && tuple.TightInconsistent == null))
+            if (mergedExclude != null ||
+                groupTuples.All(tuple => tuple.TightCharts == null && tuple.TightInconsistent == null))
+            {
                 return new(mergedPages, mergedSplit, mergedExclude, mergedReason);
+            }
 
             var mergedChartCount = groupTuples.Sum(tuple => tuple.Charts.Count);
             mergedSplit.TightTried = true;
@@ -7281,7 +7644,7 @@ namespace Editors.PackOptimizer.Core
                 return new(mergedPages, mergedSplit, null, null);
             }
 
-            ActivateSharedRepackLayout(groupTuples, true);
+            ActivateSharedRepackLayout(groupTuples, SharedRepackLayoutKind.Tight);
             var tightPages = PackSharedRepackGroupLayout(
                 nameRigid, identity, groupTuples, maximumSide, firstPageNumber, minimumGroupSaving,
                 out var tightSplit, out var tightExclude, out _);
@@ -7298,7 +7661,7 @@ namespace Editors.PackOptimizer.Core
             }
 
             // Re-layout merged charts after the tight run moves shared chart objects.
-            ActivateSharedRepackLayout(groupTuples, false);
+            ActivateSharedRepackLayout(groupTuples, SharedRepackLayoutKind.Merged);
             var again = PackSharedRepackGroupLayout(
                 nameRigid, identity, groupTuples, maximumSide, firstPageNumber, minimumGroupSaving,
                 out var split, out var excludeTuple, out var excludeReason);
@@ -7307,9 +7670,304 @@ namespace Editors.PackOptimizer.Core
             return new(again, split, excludeTuple, excludeReason);
         }
 
+        // The island layouts of a group whose merged/tight run is `baseRun` (its layout is the active one):
+        // both join rules are packed under the active padding, and the one with strictly fewer page bytes
+        // than the base replaces it. Layouts equal to one already packed are skipped. The winner is left
+        // active; the base run is returned when nothing wins.
+        private static SharedRepackGroupRun PackSharedRepackIslandStage(
+            string nameRigid,
+            string identity,
+            List<SharedRepackTuple> groupTuples,
+            int maximumSide,
+            int firstPageNumber,
+            long minimumGroupSaving,
+            SharedRepackGroupRun baseRun)
+        {
+            var baseKind = groupTuples.Any(tuple => tuple.Layout == SharedRepackLayoutKind.Tight)
+                ? SharedRepackLayoutKind.Tight
+                : SharedRepackLayoutKind.Merged;
+            var baseCharts = groupTuples.Sum(tuple => tuple.Charts.Count);
+            var baseBytes = baseRun.Pages.Sum(page => page.BytesAfter);
+            var signatures = new List<string> { GetSharedRepackGroupLayoutSignature(groupTuples) };
+            if (baseKind != SharedRepackLayoutKind.Merged)
+            {
+                ActivateSharedRepackLayout(groupTuples, SharedRepackLayoutKind.Merged);
+                signatures.Add(GetSharedRepackGroupLayoutSignature(groupTuples));
+            }
+
+            List<SharedRepackPage>? bestPages = null;
+            SharedRepackSplitInfo? bestSplit = null;
+            var bestKind = baseKind;
+            var bestBytes = baseBytes;
+            var lastKind = baseKind;
+            var islandRule = string.Empty;
+            var islandPieces = 0;
+            var tried = false;
+            foreach (var kind in new[] { SharedRepackLayoutKind.IslandAnyCell, SharedRepackLayoutKind.IslandOverlap })
+            {
+                var rule = kind == SharedRepackLayoutKind.IslandAnyCell ? 0 : 1;
+                if (groupTuples.All(tuple => tuple.IslandAlts[rule] == null))
+                    continue;
+
+                ActivateSharedRepackLayout(groupTuples, kind);
+                var signature = GetSharedRepackGroupLayoutSignature(groupTuples);
+                if (signatures.Contains(signature))
+                    continue;
+
+                signatures.Add(signature);
+                tried = true;
+                var pages = PackSharedRepackGroupLayout(
+                    nameRigid, identity, groupTuples, maximumSide, firstPageNumber, minimumGroupSaving,
+                    out var split, out var exclude, out _);
+                lastKind = kind;
+                var bytes = pages.Sum(page => page.BytesAfter);
+                if (exclude == null && pages.Count != 0 && bytes < bestBytes)
+                {
+                    bestKind = kind;
+                    bestPages = pages;
+                    bestSplit = split;
+                    bestBytes = bytes;
+                    islandRule = rule == 0 ? "any-cell" : "overlap";
+                    islandPieces = groupTuples.Sum(tuple => tuple.Charts.Count);
+                }
+            }
+
+            // Leave the winner active; the base layout is packed again if a later run moved its chart objects.
+            ActivateSharedRepackLayout(groupTuples, bestKind);
+            if (bestPages == null)
+            {
+                baseRun.Split.IslandTried = tried;
+                if (!tried || lastKind == baseKind)
+                    return baseRun;
+
+                var again = PackSharedRepackGroupLayout(
+                    nameRigid, identity, groupTuples, maximumSide, firstPageNumber, minimumGroupSaving,
+                    out var againSplit, out var againExclude, out var againReason);
+                againSplit.TightTried = baseRun.Split.TightTried;
+                againSplit.TightInconsistent = baseRun.Split.TightInconsistent;
+                againSplit.TightMergedCharts = baseRun.Split.TightMergedCharts;
+                againSplit.TightUsed = baseRun.Split.TightUsed;
+                againSplit.TightPieces = baseRun.Split.TightPieces;
+                againSplit.TightSavedBytes = baseRun.Split.TightSavedBytes;
+                againSplit.IslandTried = true;
+                return new(again, againSplit, againExclude, againReason);
+            }
+
+            if (lastKind != bestKind)
+            {
+                bestPages = PackSharedRepackGroupLayout(
+                    nameRigid, identity, groupTuples, maximumSide, firstPageNumber, minimumGroupSaving,
+                    out bestSplit, out var winnerExclude, out var winnerReason);
+                if (winnerExclude != null)
+                    return new(bestPages, bestSplit, winnerExclude, winnerReason);
+            }
+
+            // The tight fields describe the layout the island pieces replaced (tight pieces are no longer used).
+            bestSplit!.TightTried = baseRun.Split.TightTried;
+            bestSplit.TightInconsistent = baseRun.Split.TightInconsistent;
+            bestSplit.TightMergedCharts = baseRun.Split.TightMergedCharts;
+            bestSplit.IslandTried = true;
+            bestSplit.IslandUsed = true;
+            bestSplit.IslandRule = islandRule;
+            bestSplit.IslandPieces = islandPieces;
+            bestSplit.IslandBaselineCharts = baseCharts;
+            bestSplit.IslandBaselineBytes = baseBytes;
+            bestSplit.IslandSavedBytes = baseBytes - bestBytes;
+            return new(bestPages, bestSplit, null, null);
+        }
+
+        // Island layouts are packed only when they can plausibly give fewer bytes: the texels of their pieces
+        // (touched cells, duplicates counted, no gutter) must fill less than this share of the current
+        // pages' canvas. Measured on Albion: 99.6% of the island byte gain sits below 0.70.
+        internal static double SharedRepackIslandMaximumFill = 0.70;
+
+        private static bool ShouldTrySharedRepackIslands(List<SharedRepackTuple> groupTuples, List<SharedRepackPage> pages)
+        {
+            if (SharedRepackIslandPiecesDisabled || groupTuples.Any(tuple => tuple.IslandBlocked))
+                return false;
+
+            // Cheap screen first: the distinct touched cells (which every layout must hold) already fill the
+            // current pages' canvas, so no layout can be meaningfully smaller.
+            var canvas = pages.Sum(page => (double)page.LayoutWidth * page.LayoutHeight);
+            if (canvas > 0)
+            {
+                double occupied = 0;
+                foreach (var tuple in groupTuples)
+                {
+                    var map = tuple.MergedCellChart ?? tuple.CellChart;
+                    occupied += map.Count(chart => chart >= 0) * (double)tuple.Cell * tuple.Cell;
+                }
+
+                if (occupied >= SharedRepackIslandMaximumFill * canvas)
+                    return false;
+            }
+
+            foreach (var tuple in groupTuples)
+                BuildSharedRepackIslandAlts(tuple);
+            if (!groupTuples.Any(tuple => tuple.IslandAlts.Any(alt => alt != null)))
+                return false;
+
+            if (canvas <= 0)
+                return true;
+
+            var smallest = double.MaxValue;
+            for (var rule = 0; rule < 2; rule++)
+            {
+                if (groupTuples.All(tuple => tuple.IslandAlts[rule] == null))
+                    continue;
+
+                double texels = 0;
+                foreach (var tuple in groupTuples)
+                {
+                    var cellArea = (double)tuple.Cell * tuple.Cell;
+                    var charts = tuple.IslandAlts[rule]?.Charts ?? tuple.MergedCharts ?? tuple.Charts;
+                    var cellChart = tuple.MergedCellChart ?? tuple.CellChart;
+                    foreach (var chart in charts)
+                    {
+                        if (chart.OwnCells != null)
+                        {
+                            texels += chart.OwnCells.Length * cellArea;
+                            continue;
+                        }
+
+                        if (cellChart.Length != tuple.GridX * tuple.GridY)
+                            continue;
+                        var count = 0;
+                        for (var y = chart.CellY0; y <= chart.CellY1; y++)
+                        {
+                            for (var x = chart.CellX0; x <= chart.CellX1; x++)
+                            {
+                                if (cellChart[y * tuple.GridX + x] == chart.Id)
+                                    count++;
+                            }
+                        }
+
+                        texels += count * cellArea;
+                    }
+                }
+
+                smallest = Math.Min(smallest, texels);
+            }
+
+            return smallest < SharedRepackIslandMaximumFill * canvas;
+        }
+
+        // The geometry of the active layouts of a group (see GetSharedRepackLayoutSignature).
+        private static string GetSharedRepackGroupLayoutSignature(List<SharedRepackTuple> groupTuples)
+            => string.Join(
+                "|",
+                groupTuples.Select(tuple => GetSharedRepackLayoutSignature(tuple, tuple.Charts, tuple.CellChart)));
+
         // One layout's pages. Charts that a part uses together form a cluster and stay on one
         // page (so do the pieces of one merged chart). Returns null with a tuple to exclude when a
         // cluster cannot fit at all.
+        // The power-of-two canvases besides the winner (potWidth x potHeight) that a page's trimmed canvas is also
+        // searched on: every shape that holds the widest and tallest rectangle, fits the side limits and has at
+        // most twice the winner's area. Ordered by area, then squarest, then wider (as TryPackCanvases).
+        internal static List<(int Width, int Height)> GetSharedRepackExtraBasisCanvases(
+            IReadOnlyList<(int Width, int Height)> sizes,
+            int maximumWidth,
+            int maximumHeight,
+            int cell,
+            int potWidth,
+            int potHeight)
+        {
+            var result = new List<(int Width, int Height)>();
+            if (sizes.Count == 0 || cell <= 0)
+                return result;
+            var minimumWidth = NextPowerOfTwo(sizes.Max(size => size.Width));
+            var minimumHeight = NextPowerOfTwo(sizes.Max(size => size.Height));
+            var areaLimit = 2L * potWidth * potHeight;
+            for (var w = minimumWidth; w <= maximumWidth; w <<= 1)
+            {
+                for (var h = minimumHeight; h <= maximumHeight; h <<= 1)
+                {
+                    if ((long)w * h > areaLimit || w % cell != 0 || h % cell != 0 || (w == potWidth && h == potHeight))
+                        continue;
+                    result.Add((w, h));
+                }
+            }
+
+            return result
+                .OrderBy(canvas => (long)canvas.Width * canvas.Height)
+                .ThenBy(canvas => Math.Abs(Log2Exact(canvas.Width) - Log2Exact(canvas.Height)))
+                .ThenByDescending(canvas => canvas.Width)
+                .ToList();
+        }
+
+        // An extra basis is mask-searched only when its rectangle layout costs at most this percentage of the
+        // page's current layout (a test hook: 0 keeps the mask search off, int.MaxValue always runs it).
+        internal static int SharedRepackBasisMaskMarginPercent = 125;
+
+        internal readonly record struct SharedRepackBasisSearchResult(
+            bool Ok, int Width, int Height, (int X, int Y)[] Positions);
+
+        // The extra-basis searches are pure functions of the page (sizes or masks), the basis, the trim rules and
+        // the budgets, and the same page is laid out again by the padding variants and the merged/tight re-layouts,
+        // so their results are shared. Cleared when large; only the speed depends on the cache.
+        private static readonly ConcurrentDictionary<string, SharedRepackBasisSearchResult> SharedRepackBasisSearchCache = new();
+        private const int SharedRepackBasisSearchCacheLimit = 20000;
+
+        private static SharedRepackBasisSearchResult CacheSharedRepackBasisSearch(
+            bool cacheable, string key, Func<SharedRepackBasisSearchResult> search)
+        {
+            if (!cacheable)
+                return search();
+            if (SharedRepackBasisSearchCache.TryGetValue(key, out var cached))
+                return cached;
+            var result = search();
+            if (SharedRepackBasisSearchCache.Count >= SharedRepackBasisSearchCacheLimit)
+                SharedRepackBasisSearchCache.Clear();
+            SharedRepackBasisSearchCache[key] = result;
+            return result;
+        }
+
+        private static string SharedRepackBasisSearchKey(
+            string kind, int cell, int basisWidth, int basisHeight, IReadOnlyList<(int X, int Y)> slotExponents, string page)
+            => $"{kind}|{cell}|{basisWidth}x{basisHeight}|{string.Join(",", slotExponents.Select(e => $"{e.X}:{e.Y}"))}|" +
+               $"{SharedRepackTrimmedPackingWidths}|{SharedRepackLayoutOperationBudget}|{SharedRepackMaskSimBudget}|{page}";
+
+        internal static SharedRepackBasisSearchResult SearchSharedRepackBasisRect(
+            IReadOnlyList<(int Width, int Height)> pageSizes,
+            int cell,
+            int basisWidth,
+            int basisHeight,
+            Func<int, int, (int Width, int Height)?> trim,
+            IReadOnlyList<(int X, int Y)> slotExponents,
+            bool cacheable = true)
+            => CacheSharedRepackBasisSearch(
+                cacheable,
+                SharedRepackBasisSearchKey(
+                    "R", cell, basisWidth, basisHeight, slotExponents,
+                    string.Join(",", pageSizes.Select(size => $"{size.Width}x{size.Height}"))),
+                () => SharedRepackRectPacker.TryPackMinimumTrimmedCanvas(
+                    pageSizes, cell, basisWidth, basisHeight, trim, SharedRepackTrimmedPackingWidths,
+                    new SharedRepackSimBudget(SharedRepackLayoutOperationBudget),
+                    out var width, out var height, out var positions)
+                    ? new(true, width, height, positions)
+                    : default);
+
+        internal static SharedRepackBasisSearchResult SearchSharedRepackBasisMask(
+            IReadOnlyList<SharedRepackMask> masks,
+            int cell,
+            int basisWidth,
+            int basisHeight,
+            Func<int, int, (int Width, int Height)?> trim,
+            IReadOnlyList<(int X, int Y)> slotExponents,
+            long areaLimit,
+            bool cacheable = true)
+            => CacheSharedRepackBasisSearch(
+                cacheable,
+                SharedRepackBasisSearchKey(
+                    $"M{areaLimit}", cell, basisWidth, basisHeight, slotExponents,
+                    string.Join(",", masks.Select(mask => mask.Hash().ToString("x")))),
+                () => SharedRepackMaskPacker.TryPackMinimumTrimmedCanvas(
+                    masks, cell, basisWidth, basisHeight, trim, SharedRepackTrimmedPackingWidths,
+                    areaLimit, new SharedRepackSimBudget(SharedRepackMaskSimBudget),
+                    out var width, out var height, out var positions)
+                    ? new(true, width, height, positions)
+                    : default);
+
         private static List<SharedRepackPage> PackSharedRepackGroupLayout(
             string nameRigid,
             string identity,
@@ -7345,6 +8003,7 @@ namespace Editors.PackOptimizer.Core
                 {
                     chart.LayoutWidth = RoundUpTo(chart.Width, cell);
                     chart.LayoutHeight = RoundUpTo(chart.Height, cell);
+                    chart.Rotated = false;
                     // Sizing invariant: a chart's rectangle in a slot never exceeds that slot's texture.
                     foreach (var slot in slots)
                     {
@@ -7582,11 +8241,17 @@ namespace Editors.PackOptimizer.Core
                 var pageSizes = assignment.Select(index => (charts[index].LayoutWidth, charts[index].LayoutHeight)).ToList();
                 var trimmedPacking = false;
                 List<SharedRepackMask>? pageMasks = null;
+                // The masks as the charts are (unrotated) and which charts are packed turned 90 degrees.
+                List<SharedRepackMask>? pageSourceMasks = null;
+                bool[]? pageRotated = null;
                 var rectWidth = 0;
                 var rectHeight = 0;
                 Func<int, int, (int Width, int Height)?>? simTrim = null;
                 var simCanvasWidth = 0;
                 var simCanvasHeight = 0;
+                var basisChanged = false;
+                var winnerBasisWidth = 0;
+                var winnerBasisHeight = 0;
                 TryPackSharedRepackLayoutOnCanvases(
                     pageSizes, maximumWidth, maximumHeight, out var width, out var height, out var positions, canvasAllowed, solver);
                 // The canvas is cut to the packed charts (not a power of two), where every slot's size
@@ -7607,18 +8272,23 @@ namespace Editors.PackOptimizer.Core
                     simTrim = Trim;
                     simCanvasWidth = potWidth;
                     simCanvasHeight = potHeight;
+                    winnerBasisWidth = potWidth;
+                    winnerBasisHeight = potHeight;
                     var trimmed = Trim(
                         assignment.Select((index, position) => positions[position].X + charts[index].LayoutWidth).Max(),
                         assignment.Select((index, position) => positions[position].Y + charts[index].LayoutHeight).Max());
                     // The same charts packed for the smallest cut canvas instead of the smallest power of two.
-                    if (!SharedRepackTrimmedPackingDisabled && !first.TrimmedPackingDisabledVariants.Contains(first.PaddingVariant) &&
-                        SharedRepackRectPacker.TryPackMinimumTrimmedCanvas(
-                            pageSizes, cell, potWidth, potHeight, Trim, SharedRepackTrimmedPackingWidths,
-                            new SharedRepackSimBudget(SharedRepackLayoutOperationBudget),
-                            out var searchedWidth, out var searchedHeight, out var searchedPositions) &&
-                        (long)searchedWidth * searchedHeight <
+                    var winnerRect = !SharedRepackTrimmedPackingDisabled && !first.TrimmedPackingDisabledVariants.Contains(first.PaddingVariant)
+                        ? SearchSharedRepackBasisRect(
+                            pageSizes, cell, potWidth, potHeight, Trim, slotExponents, canvasAllowed == null)
+                        : default;
+                    if (winnerRect.Ok &&
+                        (long)winnerRect.Width * winnerRect.Height <
                         (trimmed is { } current ? (long)current.Width * current.Height : (long)potWidth * potHeight))
                     {
+                        var searchedWidth = winnerRect.Width;
+                        var searchedHeight = winnerRect.Height;
+                        var searchedPositions = winnerRect.Positions;
                         trimmed = (searchedWidth, searchedHeight);
                         positions = searchedPositions;
                         trimmedPacking = true;
@@ -7641,19 +8311,153 @@ namespace Editors.PackOptimizer.Core
                         var emptyCharts = 0;
                         foreach (var index in assignment)
                             masks.Add(BuildSharedRepackChartMask(charts[index], cell, ref emptyCharts));
-                        if (SharedRepackMaskPacker.TryPackMinimumTrimmedCanvas(
-                                masks, cell, potWidth, potHeight, Trim, SharedRepackTrimmedPackingWidths,
-                                (long)width * height, new SharedRepackSimBudget(SharedRepackMaskSimBudget),
-                                out var maskWidth, out var maskHeight, out var maskPositions) &&
+                        var winnerMask = SearchSharedRepackBasisMask(
+                            masks, cell, potWidth, potHeight, Trim, slotExponents, (long)width * height, canvasAllowed == null);
+                        var maskWidth = winnerMask.Width;
+                        var maskHeight = winnerMask.Height;
+                        var maskPositions = winnerMask.Positions;
+                        if (winnerMask.Ok &&
                             CutBytes(maskWidth, maskHeight) < CutBytes(width, height))
                         {
                             width = maskWidth;
                             height = maskHeight;
                             positions = maskPositions;
                             pageMasks = masks;
+                            pageSourceMasks = masks;
+                        }
+                    }
+
+                    // Charts turned 90 degrees on a canvas basis: a candidate only when some chart is turned and
+                    // the cut canvas costs strictly fewer bytes than the page's current best (any basis so far).
+                    void TryRotatedOn(int basisWidth, int basisHeight, bool allowRects, bool allowMasks, bool isWinnerBasis)
+                    {
+                        if (TryPackSharedRepackRotatedCandidate(
+                                assignment.Select(index => charts[index]).ToList(), cell, basisWidth, basisHeight, Trim,
+                                width, height, CutBytes, allowRects, allowMasks) is not { } turned)
+                            return;
+                        width = turned.Width;
+                        height = turned.Height;
+                        positions = turned.Positions;
+                        pageRotated = turned.Rotated;
+                        pageSourceMasks = turned.SourceMasks;
+                        pageMasks = turned.SourceMasks?
+                            .Select((mask, position) => GetSharedRepackFootprintMask(mask, turned.Rotated[position]))
+                            .ToList();
+                        trimmedPacking = true;
+                        if (!isWinnerBasis)
+                        {
+                            simCanvasWidth = basisWidth;
+                            simCanvasHeight = basisHeight;
+                            basisChanged = true;
+                        }
+                    }
+
+                    // The winner basis' rotated candidates (after its unrotated rectangle and mask searches).
+                    TryRotatedOn(
+                        potWidth, potHeight,
+                        !SharedRepackTrimmedPackingDisabled && !first.TrimmedPackingDisabledVariants.Contains(first.PaddingVariant),
+                        !SharedRepackMaskPackingDisabled &&
+                        !first.TrimmedPackingDisabledVariants.Contains(SharedRepackMaskBanKey(first.PaddingVariant)),
+                        true);
+
+                    // Another power-of-two shape of about the same area can trim smaller than the squarest
+                    // one (1024x480 + 256x304 cut to ~1296x496 on 2048x512, not 1024x808 on 1024x1024). Each
+                    // such basis is searched like the winner's; a page only changes when one costs fewer bytes.
+                    var rectSearch = !SharedRepackTrimmedPackingDisabled &&
+                                     !first.TrimmedPackingDisabledVariants.Contains(first.PaddingVariant);
+                    var maskSearch = !SharedRepackMaskPackingDisabled && assignment.Count > 1 &&
+                                     !first.TrimmedPackingDisabledVariants.Contains(SharedRepackMaskBanKey(first.PaddingVariant));
+                    if (canvasAllowed == null && (rectSearch || maskSearch))
+                    {
+                        List<SharedRepackMask>? extraMasks = null;
+                        foreach (var (basisWidth, basisHeight) in GetSharedRepackExtraBasisCanvases(
+                                     pageSizes, maximumWidth, maximumHeight, cell, potWidth, potHeight))
+                        {
+                            var bestWidth = 0;
+                            var bestHeight = 0;
+                            (int X, int Y)[]? bestPositions = null;
+                            List<SharedRepackMask>? bestMasks = null;
+                            var candidateRect = (Width: 0, Height: 0);
+                            var rectResult = rectSearch
+                                ? SearchSharedRepackBasisRect(
+                                    pageSizes, cell, basisWidth, basisHeight, Trim, slotExponents)
+                                : default;
+                            var rOk = rectResult.Ok;
+                            var basisRectWidth = rectResult.Width;
+                            var basisRectHeight = rectResult.Height;
+                            var basisRectPositions = rectResult.Positions;
+                            if (rOk)
+                            {
+                                bestWidth = basisRectWidth;
+                                bestHeight = basisRectHeight;
+                                bestPositions = basisRectPositions;
+                                candidateRect = (basisRectWidth, basisRectHeight);
+                            }
+
+                            // The mask search costs far more than the rectangle search and nearly only pays off on a
+                            // basis whose rectangle layout already comes close to the current one.
+                            var maskGate = maskSearch && (!rectSearch || (bestPositions != null &&
+                                CutBytes(bestWidth, bestHeight) * 100 <= CutBytes(width, height) * SharedRepackBasisMaskMarginPercent));
+                            if (maskGate)
+                            {
+                                if (extraMasks == null)
+                                {
+                                    extraMasks = new List<SharedRepackMask>(assignment.Count);
+                                    var extraEmpty = 0;
+                                    foreach (var index in assignment)
+                                        extraMasks.Add(BuildSharedRepackChartMask(charts[index], cell, ref extraEmpty));
+                                }
+
+                                // A mask result only matters when it beats the page's current layout too.
+                                var limitArea = (long)width * height;
+                                if (bestPositions != null)
+                                    limitArea = Math.Min(limitArea, (long)bestWidth * bestHeight);
+                                var maskResult = SearchSharedRepackBasisMask(
+                                    extraMasks, cell, basisWidth, basisHeight, Trim, slotExponents, limitArea);
+                                var mOk = maskResult.Ok;
+                                var basisMaskWidth = maskResult.Width;
+                                var basisMaskHeight = maskResult.Height;
+                                var basisMaskPositions = maskResult.Positions;
+                                if (mOk &&
+                                    (bestPositions == null || CutBytes(basisMaskWidth, basisMaskHeight) < CutBytes(bestWidth, bestHeight)))
+                                {
+                                    bestWidth = basisMaskWidth;
+                                    bestHeight = basisMaskHeight;
+                                    bestPositions = basisMaskPositions;
+                                    bestMasks = extraMasks;
+                                }
+                            }
+
+                            // Strictly cheaper only, so a page without a gain keeps the winner basis' layout.
+                            if (bestPositions != null && CutBytes(bestWidth, bestHeight) < CutBytes(width, height))
+                            {
+                                width = bestWidth;
+                                height = bestHeight;
+                                positions = bestPositions;
+                                pageMasks = bestMasks;
+                                pageSourceMasks = bestMasks;
+                                pageRotated = null;
+                                if (candidateRect.Width > 0)
+                                {
+                                    rectWidth = candidateRect.Width;
+                                    rectHeight = candidateRect.Height;
+                                    trimmedPacking = true;
+                                }
+
+                                simCanvasWidth = basisWidth;
+                                simCanvasHeight = basisHeight;
+                                basisChanged = true;
+                            }
+
+                            // Rotated candidates on this basis, against the overall best. The margin gate that skipped
+                            // the unrotated mask search here skips the rotated mask search too.
+                            TryRotatedOn(basisWidth, basisHeight, rectSearch, maskGate, false);
                         }
                     }
                 }
+
+                if (basisChanged)
+                    split.CanvasBasisNotes.Add($"{simCanvasWidth}x{simCanvasHeight} instead of {winnerBasisWidth}x{winnerBasisHeight}");
 
                 var hash = StableHash($"{identity}|{groupTextures}|{first.GroupKey}|{pages.Count}");
                 var page = new SharedRepackPage
@@ -7676,11 +8480,14 @@ namespace Editors.PackOptimizer.Core
                     chart.PackX = positions[position].X;
                     chart.PackY = positions[position].Y;
                     chart.Page = page;
+                    chart.Rotated = pageRotated != null && pageRotated[position];
                     page.Charts.Add(chart);
                     if (pageMasks != null)
                     {
+                        // ChartMasks: the footprint on the page. ChartRectangles: the cells to copy, in the
+                        // chart's own (unrotated) frame; the writers turn them with SharedRepackRotation.
                         page.ChartMasks[chart] = pageMasks[position];
-                        page.ChartRectangles[chart] = pageMasks[position].ToRectangles()
+                        page.ChartRectangles[chart] = (pageSourceMasks ?? pageMasks)[position].ToRectangles()
                             .Select(rectangle => (rectangle.X * cell, rectangle.Y * cell, rectangle.Width * cell, rectangle.Height * cell))
                             .ToList();
                     }
@@ -7759,6 +8566,7 @@ namespace Editors.PackOptimizer.Core
                 }
             }
 
+            split.RotatedCharts = CountSharedRepackRotatedCharts(pages);
             return pages;
         }
 
@@ -8213,8 +9021,9 @@ namespace Editors.PackOptimizer.Core
         }
 
         // The tuples' charts mapped to a slot's pixels at level 0: in-bounds source rectangle
-        // and the destination origin.
-        private static IEnumerable<(SharedRepackChart Chart, int SourceX, int SourceY, int Width, int Height, int DestinationX, int DestinationY)>
+        // and the destination origin. A rotated chart's destination is the rotated footprint of that
+        // rectangle (DestinationWidth x DestinationHeight = Height x Width, origin = its top-left corner).
+        private static IEnumerable<(SharedRepackChart Chart, int SourceX, int SourceY, int Width, int Height, int DestinationX, int DestinationY, bool Rotated, int DestinationWidth, int DestinationHeight)>
             EnumerateSharedRepackSlotCharts(SharedRepackPage page, SharedRepackSlotOutput output, SharedRepackTuple tuple)
         {
             var exponent = tuple.SourceExponent[output.Slot];
@@ -8233,14 +9042,25 @@ namespace Editors.PackOptimizer.Core
 
                     var sourceX = ScaleByExponent(x0, exponent.X);
                     var sourceY = ScaleByExponent(y0, exponent.Y);
+                    var width = ScaleByExponent(x1 - x0, exponent.X);
+                    var height = ScaleByExponent(y1 - y0, exponent.Y);
+                    var offsetX = sourceX - ScaleByExponent(chart.X0, exponent.X);
+                    var offsetY = sourceY - ScaleByExponent(chart.Y0, exponent.Y);
+                    var originX = ScaleByExponent(chart.PackX, output.ExponentX);
+                    var originY = ScaleByExponent(chart.PackY, output.ExponentY);
+                    if (chart.Rotated)
+                    {
+                        var layoutHeight = ScaleByExponent(chart.LayoutHeight, output.ExponentY);
+                        var turned = SharedRepackRotation.RotateRectangle(offsetX, offsetY, width, height, layoutHeight);
+                        yield return (
+                            chart, sourceX, sourceY, width, height,
+                            originX + turned.X, originY + turned.Y, true, turned.Width, turned.Height);
+                        continue;
+                    }
+
                     yield return (
-                        chart,
-                        sourceX,
-                        sourceY,
-                        ScaleByExponent(x1 - x0, exponent.X),
-                        ScaleByExponent(y1 - y0, exponent.Y),
-                        ScaleByExponent(chart.PackX, output.ExponentX) + (sourceX - ScaleByExponent(chart.X0, exponent.X)),
-                        ScaleByExponent(chart.PackY, output.ExponentY) + (sourceY - ScaleByExponent(chart.Y0, exponent.Y)));
+                        chart, sourceX, sourceY, width, height,
+                        originX + offsetX, originY + offsetY, false, width, height);
                 }
             }
         }
@@ -8433,8 +9253,8 @@ namespace Editors.PackOptimizer.Core
                         {
                             // The chart has shrunk below a texel, but the box filter still draws it: its
                             // blocks hold visible texels, not padding.
-                            var lastX = (item.DestinationX + item.Width + (1 << level) - 1) >> level;
-                            var lastY = (item.DestinationY + item.Height + (1 << level) - 1) >> level;
+                            var lastX = (item.DestinationX + item.DestinationWidth + (1 << level) - 1) >> level;
+                            var lastY = (item.DestinationY + item.DestinationHeight + (1 << level) - 1) >> level;
                             SharedRepackBlockCopier.Mark(
                                 levelFates, blocksWide[level], blocksHigh[level], destinationX, destinationY,
                                 Math.Max(1, lastX - destinationX), Math.Max(1, lastY - destinationY),
@@ -8456,12 +9276,15 @@ namespace Editors.PackOptimizer.Core
                             item.SourceY,
                             item.DestinationX,
                             item.DestinationY);
+                        // A rotated crop must also be whole texels of this level in both sizes.
+                        if (reason == null && item.Rotated && ((item.Width | item.Height) & ((1 << level) - 1)) != 0)
+                            reason = SharedRepackBlockFate.Misaligned;
 
                         if (reason != null)
                         {
                             SharedRepackBlockCopier.Mark(
                                 levelFates, blocksWide[level], blocksHigh[level], destinationX, destinationY,
-                                width, height, reason.Value);
+                                item.Rotated ? height : width, item.Rotated ? width : height, reason.Value);
                             continue;
                         }
 
@@ -8474,6 +9297,28 @@ namespace Editors.PackOptimizer.Core
                         var sourceBlocksWide = SharedRepackBlockCopier.BlocksFor(sourceLevelWidth);
                         var sourceBlocksHigh = SharedRepackBlockCopier.BlocksFor(sourceLevelHeight);
                         var ignoredVerificationFailures = 0;
+                        if (item.Rotated)
+                        {
+                            SharedRepackBlockCopier.CopyRectangleRotated(
+                                output.Format,
+                                source.Dds.AsSpan(sourceOffset, checked((int)sourceLayout.LevelBytes(level))),
+                                sourceBlocksWide,
+                                sourceBlocksHigh,
+                                scratch,
+                                blocksWide[level],
+                                blocksHigh[level],
+                                bytesPerBlock,
+                                sourceX,
+                                sourceY,
+                                destinationX,
+                                destinationY,
+                                Math.Min(width, sourceLevelWidth - sourceX),
+                                Math.Min(height, sourceLevelHeight - sourceY),
+                                levelFates,
+                                ref ignoredVerificationFailures);
+                            continue;
+                        }
+
                         SharedRepackBlockCopier.CopyRectangle(
                             source.Dds.AsSpan(sourceOffset, checked((int)sourceLayout.LevelBytes(level))),
                             sourceBlocksWide,
@@ -8556,12 +9401,32 @@ namespace Editors.PackOptimizer.Core
                     var sourceX = ScaleByExponent(chart.X0, exponent.X);
                     var sourceY = ScaleByExponent(chart.Y0, exponent.Y);
                     // Only the chart's rectangles (its mask cells on a mask-packed page) are written.
+                    var layoutHeightOut = ScaleByExponent(chart.LayoutHeight, output.ExponentY);
                     foreach (var rectangle in GetSharedRepackChartRectangles(page, chart))
                     {
                         var rectLeft = ScaleByExponent(rectangle.X, output.ExponentX);
                         var rectRight = ScaleByExponent(rectangle.X + rectangle.Width, output.ExponentX);
                         var rectTop = ScaleByExponent(rectangle.Y, output.ExponentY);
                         var rectBottom = ScaleByExponent(rectangle.Y + rectangle.Height, output.ExponentY);
+                        if (chart.Rotated)
+                        {
+                            // The same texels (values unchanged), each moved to its rotated place.
+                            for (var y = rectTop; y < rectBottom; y++)
+                            {
+                                var sourceRow = Math.Clamp(sourceY + (y >> shiftY), 0, height - 1);
+                                for (var x = rectLeft; x < rectRight; x++)
+                                {
+                                    var sourceColumn = Math.Clamp(sourceX + (x >> shiftX), 0, width - 1);
+                                    var (turnedX, turnedY) = SharedRepackRotation.RotateTexel(x, y, layoutHeightOut);
+                                    Buffer.BlockCopy(
+                                        bgra, (sourceRow * width + sourceColumn) * 4, canvas,
+                                        ((destinationY + turnedY) * output.Width + destinationX + turnedX) * 4, 4);
+                                }
+                            }
+
+                            continue;
+                        }
+
                         for (var y = rectTop; y < rectBottom; y++)
                         {
                             var row = Math.Clamp(sourceY + (y >> shiftY), 0, height - 1);
@@ -8610,16 +9475,32 @@ namespace Editors.PackOptimizer.Core
                             // One seed per rectangle: a mask-packed chart seeds only its mask cells.
                             foreach (var rectangle in GetSharedRepackChartRectangles(page, chart))
                             {
+                                var rectangleWidth = ScaleByExponent(rectangle.Width, output.ExponentX);
+                                var rectangleHeight = ScaleByExponent(rectangle.Height, output.ExponentY);
+                                var seedDestinationX = ScaleByExponent(chart.PackX + rectangle.X, output.ExponentX);
+                                var seedDestinationY = ScaleByExponent(chart.PackY + rectangle.Y, output.ExponentY);
+                                if (chart.Rotated)
+                                {
+                                    var turned = SharedRepackRotation.RotateRectangle(
+                                        ScaleByExponent(rectangle.X, output.ExponentX),
+                                        ScaleByExponent(rectangle.Y, output.ExponentY),
+                                        rectangleWidth, rectangleHeight,
+                                        ScaleByExponent(chart.LayoutHeight, output.ExponentY));
+                                    seedDestinationX = ScaleByExponent(chart.PackX, output.ExponentX) + turned.X;
+                                    seedDestinationY = ScaleByExponent(chart.PackY, output.ExponentY) + turned.Y;
+                                }
+
                                 var seed = SharedRepackMipSeeder.Seed(
                                     level, shiftX, shiftY,
                                     ScaleByExponent(chart.X0 + rectangle.X, exponent.X),
                                     ScaleByExponent(chart.Y0 + rectangle.Y, exponent.Y),
-                                    ScaleByExponent(chart.PackX + rectangle.X, output.ExponentX),
-                                    ScaleByExponent(chart.PackY + rectangle.Y, output.ExponentY),
-                                    ScaleByExponent(rectangle.Width, output.ExponentX),
-                                    ScaleByExponent(rectangle.Height, output.ExponentY),
+                                    seedDestinationX,
+                                    seedDestinationY,
+                                    rectangleWidth,
+                                    rectangleHeight,
                                     levelData, pixels, levelWidth, levelHeight, out var partialEdge,
-                                    seedStats.Differences[Math.Min(level, seedStats.Differences.Length - 1)]);
+                                    seedStats.Differences[Math.Min(level, seedStats.Differences.Length - 1)],
+                                    chart.Rotated);
                                 seedStats.Counts[(int)seed]++;
                                 if (partialEdge && seed == SharedRepackMipSeed.SourceMip)
                                     seedStats.PartialEdge++;
@@ -8711,9 +9592,14 @@ namespace Editors.PackOptimizer.Core
                             item.DestinationX,
                             item.DestinationY);
 
+                        if (reason == null && item.Rotated && ((item.Width | item.Height) & ((1 << level) - 1)) != 0)
+                            reason = SharedRepackBlockFate.Misaligned;
+
                         if (reason != null)
                         {
-                            SharedRepackBlockCopier.Mark(fates, destinationBlocksWide, destinationBlocksHigh, destinationX, destinationY, width, height, reason.Value);
+                            SharedRepackBlockCopier.Mark(
+                                fates, destinationBlocksWide, destinationBlocksHigh, destinationX, destinationY,
+                                item.Rotated ? height : width, item.Rotated ? width : height, reason.Value);
                             continue;
                         }
 
@@ -8725,6 +9611,28 @@ namespace Editors.PackOptimizer.Core
                         var sourceOffset = checked((int)GetSharedRepackLevelOffset(sourceLayout, level));
                         var sourceBlocksWide = SharedRepackBlockCopier.BlocksFor(sourceLevelWidth);
                         var sourceBlocksHigh = SharedRepackBlockCopier.BlocksFor(sourceLevelHeight);
+                        if (item.Rotated)
+                        {
+                            SharedRepackBlockCopier.CopyRectangleRotated(
+                                output.Format,
+                                source.Dds.AsSpan(sourceOffset, checked((int)sourceLayout.LevelBytes(level))),
+                                sourceBlocksWide,
+                                sourceBlocksHigh,
+                                dds.AsSpan(destinationOffset, destinationBytes),
+                                destinationBlocksWide,
+                                destinationBlocksHigh,
+                                bytesPerBlock,
+                                sourceX,
+                                sourceY,
+                                destinationX,
+                                destinationY,
+                                Math.Min(width, sourceLevelWidth - sourceX),
+                                Math.Min(height, sourceLevelHeight - sourceY),
+                                fates,
+                                ref verifyFailures);
+                            continue;
+                        }
+
                         SharedRepackBlockCopier.CopyRectangle(
                             source.Dds.AsSpan(sourceOffset, checked((int)sourceLayout.LevelBytes(level))),
                             sourceBlocksWide,
@@ -9296,6 +10204,62 @@ namespace Editors.PackOptimizer.Core
 
         // Test hook: no tight pieces are built (the merged-chart layout of an earlier output version).
         private static bool SharedRepackTightPiecesDisabled;
+        // Test hook: no chart is packed turned 90 degrees (the pages of an earlier output version).
+        private static bool SharedRepackRotationDisabled;
+        // Shaders (name as in Wh3ShaderTextureChannels.json, i.e. shaders/<name>.xml.shader without the
+        // folder and extension) whose materials never get rotated charts, e.g. because their pixel shaders
+        // use UV derivatives. Case-insensitive.
+        private static readonly HashSet<string> SharedRepackRotationDeniedShaders = new(StringComparer.OrdinalIgnoreCase)
+        {
+            // Pixel shaders with UV/screen derivative instructions (scan of the compiled shaders).
+            "battle_wh3_rock_01", "campaign_terrain_global_blend", "detail_diffuse_normal_01", "parallax_01",
+            "rigid_battle_mountain", "rigid_battle_rock_terrain_blend", "rigid_building_terrainblend",
+            "rigid_campaign_floating_island", "rigid_campaign_mountain_colour_gradient",
+            "rigid_campaign_mountain_emissive", "rigid_campaign_mountain", "rigid_campaign_rock_terrain_blend",
+            "rigid_waterfall_opaque", "terrain_blend", "toad_dragon_parallax_decal",
+            "vfx_parallax_decal_emissive_mask", "vfx_parallax_decal", "vfx_rigid_emissive_terrain_blend",
+            "wh2_battle_terrain_props_wh2_rockset_01",
+            "rigidcampaigntrees", "rigidcampaignvegetation", "rigidgrass", "rigidgrasswet",
+            "rigidprojecteddecal", "rigidterrain", "rigidterrainblend", "rigidterraintessellation",
+        };
+
+        // Conservative name rule on top of the set: any shader whose name contains one of these is denied.
+        private static readonly string[] SharedRepackRotationDeniedShaderFragments =
+        [
+            "parallax", "decal", "terrain", "grass", "vegetation", "tree", "mountain", "rock", "waterfall",
+            "floating_island", "detail_diffuse_normal",
+        ];
+
+        // True when charts of materials with this shader (path or name) may never be rotated; an unknown
+        // (empty) shader counts as denied.
+        internal static bool IsSharedRepackRotationDeniedShader(string shader)
+        {
+            var name = GetSharedRepackShaderName(shader);
+            return name.Length == 0 ||
+                   SharedRepackRotationDeniedShaders.Contains(name) ||
+                   SharedRepackRotationDeniedShaderFragments.Any(
+                       fragment => name.Contains(fragment, StringComparison.OrdinalIgnoreCase));
+        }
+
+        private static string GetSharedRepackShaderName(string shader)
+        {
+            var name = Normalize(shader).Replace('\\', '/');
+            var slash = name.LastIndexOf('/');
+            if (slash >= 0)
+                name = name[(slash + 1)..];
+            const string extension = ".xml.shader";
+            return name.EndsWith(extension, StringComparison.OrdinalIgnoreCase) ? name[..^extension.Length] : name;
+        }
+
+        // Slots holding direction or offset data (distortion, flow, scroll, parallax height): their texel
+        // values are vectors in the texture's own axes, which a turned chart would misread.
+        private static bool IsSharedRepackDirectionSlot(string slot)
+            => slot.Contains("distortion", StringComparison.OrdinalIgnoreCase) ||
+               slot.Contains("flow", StringComparison.OrdinalIgnoreCase) ||
+               slot.Contains("direction", StringComparison.OrdinalIgnoreCase) ||
+               slot.Contains("scroll", StringComparison.OrdinalIgnoreCase) ||
+               slot.Contains("parallax", StringComparison.OrdinalIgnoreCase) ||
+               slot.Contains("height", StringComparison.OrdinalIgnoreCase);
         // Test hook: every canvas stays a power of two (the pages of an earlier output version).
         private static bool SharedRepackTrimmedCanvasDisabled;
         // Test hook: cut canvases keep the power-of-two packing (the pages of an earlier output version).
@@ -9345,8 +10309,17 @@ namespace Editors.PackOptimizer.Core
             int vertex)
         {
             var chart = tuple.Charts[part.VertexChart[vertex]];
-            var u = (chart.PackX + (part.U[vertex] * tuple.ReferenceWidth - chart.X0)) / page.LayoutWidth;
-            var v = (chart.PackY + (part.V[vertex] * tuple.ReferenceHeight - chart.Y0)) / page.LayoutHeight;
+            var localX = part.U[vertex] * tuple.ReferenceWidth - chart.X0;
+            var localY = part.V[vertex] * tuple.ReferenceHeight - chart.Y0;
+            if (chart.Rotated)
+            {
+                var (rotatedU, rotatedV) = SharedRepackRotation.MapUv(
+                    localX, localY, chart.LayoutHeight, chart.PackX, chart.PackY, page.LayoutWidth, page.LayoutHeight);
+                return ((float)rotatedU, (float)rotatedV);
+            }
+
+            var u = (chart.PackX + localX) / page.LayoutWidth;
+            var v = (chart.PackY + localY) / page.LayoutHeight;
             return ((float)u, (float)v);
         }
 
@@ -9435,7 +10408,7 @@ namespace Editors.PackOptimizer.Core
                     {
                         int[] corners = [indices[index], indices[index + 1], indices[index + 2]];
                         if (triangleCounter++ % stride != 0 &&
-                            !(tuple.Tight && !sampledPieces.Contains(tuple.Charts[part.VertexChart[corners[0]]])))
+                            !(tuple.Charts[part.VertexChart[corners[0]]] is { Piece: true } unsampled && !sampledPieces.Contains(unsampled)))
                         {
                             continue;
                         }
@@ -9506,8 +10479,8 @@ namespace Editors.PackOptimizer.Core
 
                                         var edgeRectX = ScaleByExponent(chart.PackX, output.ExponentX) >> level;
                                         var edgeRectY = ScaleByExponent(chart.PackY, output.ExponentY) >> level;
-                                        var edgeRectW = ScaleByExponent(chart.LayoutWidth, output.ExponentX) >> level;
-                                        var edgeRectH = ScaleByExponent(chart.LayoutHeight, output.ExponentY) >> level;
+                                        var edgeRectW = ScaleByExponent(chart.PackedWidth, output.ExponentX) >> level;
+                                        var edgeRectH = ScaleByExponent(chart.PackedHeight, output.ExponentY) >> level;
                                         var edgeDistance = Math.Min(
                                             Math.Min(tx - edgeRectX, edgeRectX + edgeRectW - 1 - tx),
                                             Math.Min(ty - edgeRectY, edgeRectY + edgeRectH - 1 - ty));
@@ -11388,8 +12361,8 @@ namespace Editors.PackOptimizer.Core
 
                 var perPixel = item.BytesAfter / area;
                 page += item.BytesAfter;
-                var width = item.Charts.Max(chart => chart.PackX + chart.LayoutWidth);
-                var height = item.Charts.Max(chart => chart.PackY + chart.LayoutHeight);
+                var width = item.Charts.Max(chart => chart.PackX + chart.PackedWidth);
+                var height = item.Charts.Max(chart => chart.PackY + chart.PackedHeight);
                 trimmed += perPixel * width * height;
                 foreach (var chart in item.Charts)
                 {
@@ -11597,6 +12570,44 @@ namespace Editors.PackOptimizer.Core
                     $"{usedGated.Sum(split => split.TightMergedCharts):N0} chart(s), pages {FormatSignedBytes(-usedGated.Sum(split => split.TightSavedBytes))} bytes); " +
                     $"{tightAll.Count(split => !split.TightUsed && !split.TightInconsistent):N0} group(s) kept the merged charts " +
                     $"(pieces not smaller); internal inconsistencies (merged charts kept): {tightAll.Count(split => split.TightInconsistent):N0}");
+            }
+
+            // Island pieces: one piece per mesh UV island (islands sharing cells are joined by the rule that
+            // packs smaller), per group against the layout it would otherwise use.
+            var islandBuilt = built.Where(waste => waste.Split is { IslandTried: true }).Select(waste => waste.Split!).ToList();
+            var islandGated = gated.Where(waste => waste.Split is { IslandTried: true }).Select(waste => waste.Split!).ToList();
+            var islandAll = islandBuilt.Concat(islandGated).ToList();
+            if (islandAll.Count != 0)
+            {
+                var usedBuilt = islandBuilt.Where(split => split.IslandUsed).ToList();
+                var usedGated = islandGated.Where(split => split.IslandUsed).ToList();
+                sb.AppendLine(
+                    $"  Island pieces (one piece per mesh UV island, islands sharing cells joined by any-cell or overlap rule): " +
+                    $"{islandAll.Count:N0} group(s) had a different island layout to try; used by {usedBuilt.Count:N0} built group(s) " +
+                    $"({usedBuilt.Count(split => split.IslandRule == "any-cell"):N0} any-cell, {usedBuilt.Count(split => split.IslandRule == "overlap"):N0} overlap; " +
+                    $"{usedBuilt.Sum(split => split.IslandPieces):N0} piece(s) instead of {usedBuilt.Sum(split => split.IslandBaselineCharts):N0}, " +
+                    $"pages {FormatSignedBytes(-usedBuilt.Sum(split => split.IslandSavedBytes))} bytes) and by " +
+                    $"{usedGated.Count:N0} left-untouched group(s) ({usedGated.Sum(split => split.IslandPieces):N0} piece(s) instead of " +
+                    $"{usedGated.Sum(split => split.IslandBaselineCharts):N0}, pages {FormatSignedBytes(-usedGated.Sum(split => split.IslandSavedBytes))} bytes); " +
+                    $"{islandAll.Count(split => !split.IslandUsed):N0} group(s) kept their layout (island pieces not smaller)");
+            }
+
+            if (result.IslandRejectedGroups.Count != 0 || result.IslandRejectedSets.Count != 0)
+            {
+                sb.AppendLine(
+                    $"  Island pieces rejected by the pack-size gate (built only with them, and the pack would grow: pages against " +
+                    $"the pack-owned originals removed): {result.IslandRejectedGroups.Count:N0} group(s) (+{result.IslandRejectedGroups.Values.Sum():N0} bytes) " +
+                    $"and {result.IslandRejectedSets.Count:N0} set(s) (+{result.IslandRejectedSets.Values.Sum():N0} bytes)");
+            }
+
+            // Charts packed turned 90 degrees (SharedRepackRotation).
+            var rotatedSplits = built.Where(waste => waste.Split != null).Select(waste => waste.Split!).ToList();
+            var rotatedTotal = rotatedSplits.Sum(split => split.RotatedCharts);
+            if (rotatedTotal > 0)
+            {
+                sb.AppendLine(
+                    $"  Rotated charts (packed turned 90 degrees clockwise, texel values unchanged, UVs remapped): " +
+                    $"{rotatedTotal:N0} chart(s) in {rotatedSplits.Count(split => split.RotatedCharts > 0):N0} group(s)");
             }
         }
 

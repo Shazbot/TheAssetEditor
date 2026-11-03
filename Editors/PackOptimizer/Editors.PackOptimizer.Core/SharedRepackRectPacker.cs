@@ -169,71 +169,79 @@ namespace Editors.PackOptimizer.Core
             int canvasHeight,
             bool areaFit,
             SharedRepackSimBudget? budget,
-            out (int X, int Y)[] positions)
+            out (int X, int Y)[] positions,
+            bool[]? mayRotate = null,
+            bool[]? rotated = null)
         {
             positions = new (int X, int Y)[sizes.Count];
             var state = new MaxRectsState(canvasWidth, canvasHeight, areaFit, budget);
             foreach (var index in order)
             {
-                if (!state.TryPlace(sizes[index].Width, sizes[index].Height, out var x, out var y))
+                var canRotate = mayRotate != null && mayRotate[index];
+                if (!state.TryPlace(sizes[index].Width, sizes[index].Height, canRotate, out var x, out var y, out var turned))
                     return false;
                 positions[index] = (x, y);
+                if (rotated != null)
+                    rotated[index] = turned;
             }
 
             return true;
         }
 
-        // Skyline, bottom-left: each rectangle goes where its top edge ends lowest.
+        // Skyline, bottom-left: each rectangle goes where its top edge ends lowest. A rectangle that may
+        // rotate is tried both ways; the rotated one is taken only when its top edge ends strictly lower
+        // (or equal and further left), so ties keep the unrotated rectangle. positions are the top-left of
+        // the placed footprint; rotated[index] says the footprint is the rotated rectangle.
         public static bool TrySkyline(
             IReadOnlyList<(int Width, int Height)> sizes,
             int[] order,
             int canvasWidth,
             int canvasHeight,
             SharedRepackSimBudget? budget,
-            out (int X, int Y)[] positions)
+            out (int X, int Y)[] positions,
+            bool[]? mayRotate = null,
+            bool[]? rotated = null)
         {
             positions = new (int X, int Y)[sizes.Count];
             var line = new List<(int X, int Y, int W)> { (0, 0, canvasWidth) };
             foreach (var index in order)
             {
                 var (width, height) = sizes[index];
-                if (width > canvasWidth || height > canvasHeight)
+                var canRotate = mayRotate != null && mayRotate[index] && width != height;
+                var plainFits = width <= canvasWidth && height <= canvasHeight;
+                var turnedFits = canRotate && height <= canvasWidth && width <= canvasHeight;
+                if (!plainFits && !turnedFits)
                     return false;
 
                 var bestTop = int.MaxValue;
                 var bestX = -1;
                 var bestY = 0;
-                var bestSegment = -1;
-                for (var segment = 0; segment < line.Count; segment++)
+                var turned = false;
+                if (plainFits)
                 {
-                    if (budget != null && ++budget.Operations > budget.MaximumOperations)
+                    if (!SkylineSearch(line, width, height, canvasWidth, canvasHeight, budget, out bestTop, out bestX, out bestY) &&
+                        budget is { Exceeded: true })
+                    {
                         return false;
-
-                    var x = line[segment].X;
-                    if (x + width > canvasWidth)
-                        break;
-
-                    var y = 0;
-                    var covered = 0;
-                    for (var next = segment; covered < width; next++)
-                    {
-                        y = Math.Max(y, line[next].Y);
-                        covered += line[next].W;
-                    }
-
-                    if (y + height > canvasHeight)
-                        continue;
-                    if (y + height < bestTop || (y + height == bestTop && x < bestX))
-                    {
-                        bestTop = y + height;
-                        bestX = x;
-                        bestY = y;
-                        bestSegment = segment;
                     }
                 }
 
-                if (bestSegment < 0)
+                if (turnedFits && !(budget is { Exceeded: true }) &&
+                    SkylineSearch(line, height, width, canvasWidth, canvasHeight, budget, out var turnedTop, out var turnedX, out var turnedY) &&
+                    (bestX < 0 || turnedTop < bestTop || (turnedTop == bestTop && turnedX < bestX)))
+                {
+                    bestTop = turnedTop;
+                    bestX = turnedX;
+                    bestY = turnedY;
+                    turned = true;
+                }
+
+                if (bestX < 0)
                     return false;
+                if (turned)
+                    (width, height) = (height, width);
+                if (rotated != null)
+                    rotated[index] = turned;
 
                 positions[index] = (bestX, bestY);
                 // Raise the skyline over [bestX, bestX + width).
@@ -268,6 +276,54 @@ namespace Editors.PackOptimizer.Core
             return true;
         }
 
+        // The lowest place (top edge, then leftmost) a width x height rectangle fits on the skyline;
+        // false when none fits or the budget ran out.
+        private static bool SkylineSearch(
+            List<(int X, int Y, int W)> line,
+            int width,
+            int height,
+            int canvasWidth,
+            int canvasHeight,
+            SharedRepackSimBudget? budget,
+            out int bestTop,
+            out int bestX,
+            out int bestY)
+        {
+            bestTop = int.MaxValue;
+            bestX = -1;
+            bestY = 0;
+            var found = false;
+            for (var segment = 0; segment < line.Count; segment++)
+            {
+                if (budget != null && ++budget.Operations > budget.MaximumOperations)
+                    return false;
+
+                var x = line[segment].X;
+                if (x + width > canvasWidth)
+                    break;
+
+                var y = 0;
+                var covered = 0;
+                for (var next = segment; covered < width; next++)
+                {
+                    y = Math.Max(y, line[next].Y);
+                    covered += line[next].W;
+                }
+
+                if (y + height > canvasHeight)
+                    continue;
+                if (y + height < bestTop || (y + height == bestTop && x < bestX))
+                {
+                    bestTop = y + height;
+                    bestX = x;
+                    bestY = y;
+                    found = true;
+                }
+            }
+
+            return found;
+        }
+
         // First success of the full packer set on a fixed canvas (unit grid).
         public static bool TryBest(
             IReadOnlyList<(int Width, int Height)> sizes,
@@ -275,7 +331,9 @@ namespace Editors.PackOptimizer.Core
             int canvasHeight,
             SharedRepackSimBudget? budget,
             out (int X, int Y)[] positions,
-            int[][]? orderCache = null)
+            int[][]? orderCache = null,
+            bool[]? mayRotate = null,
+            bool[]? rotated = null)
         {
             // The orders depend on the sizes only; a caller trying several canvases passes one cache.
             orderCache ??= new int[3][];
@@ -284,9 +342,12 @@ namespace Editors.PackOptimizer.Core
                 return false;
 
             long area = 0;
-            foreach (var (width, height) in sizes)
+            for (var index = 0; index < sizes.Count; index++)
             {
-                if (width > canvasWidth || height > canvasHeight)
+                var (width, height) = sizes[index];
+                var fits = width <= canvasWidth && height <= canvasHeight;
+                var turnedFits = mayRotate != null && mayRotate[index] && height <= canvasWidth && width <= canvasHeight;
+                if (!fits && !turnedFits)
                     return false;
                 area += (long)width * height;
             }
@@ -297,9 +358,9 @@ namespace Editors.PackOptimizer.Core
             for (var mode = 0; mode < 3; mode++)
             {
                 var order = orderCache[mode] ??= OrderBy(sizes, mode);
-                if (TryMaxRects(sizes, order, canvasWidth, canvasHeight, false, budget, out positions) ||
-                    TryMaxRects(sizes, order, canvasWidth, canvasHeight, true, budget, out positions) ||
-                    TrySkyline(sizes, order, canvasWidth, canvasHeight, budget, out positions))
+                if (TryMaxRects(sizes, order, canvasWidth, canvasHeight, false, budget, out positions, mayRotate, rotated) ||
+                    TryMaxRects(sizes, order, canvasWidth, canvasHeight, true, budget, out positions, mayRotate, rotated) ||
+                    TrySkyline(sizes, order, canvasWidth, canvasHeight, budget, out positions, mayRotate, rotated))
                 {
                     return true;
                 }
@@ -390,7 +451,9 @@ namespace Editors.PackOptimizer.Core
             SharedRepackSimBudget? budget,
             out int trimmedWidth,
             out int trimmedHeight,
-            out (int X, int Y)[] positions)
+            out (int X, int Y)[] positions,
+            bool[]? mayRotate = null,
+            bool[]? rotated = null)
         {
             trimmedWidth = trimmedHeight = 0;
             positions = [];
@@ -402,16 +465,34 @@ namespace Editors.PackOptimizer.Core
 
             var scaled = sizes.Select(size => (size.Width / unit, size.Height / unit)).ToList();
             var gridHeight = canvasHeight / unit;
-            var widest = scaled.Max(size => size.Item1);
             var gridWidth = canvasWidth / unit;
-            if (widest > gridWidth || scaled.Max(size => size.Item2) > gridHeight)
+            if (scaled.Max(size => size.Item1) > gridWidth || scaled.Max(size => size.Item2) > gridHeight)
                 return false;
 
+            // Rotation (MaxRects and skyline only; the shelf stays unrotated and the caller has its result):
+            // only rectangles that are not square can gain from it.
+            bool[]? turnable = null;
+            if (mayRotate != null)
+            {
+                turnable = scaled.Select((size, index) => mayRotate[index] && size.Item1 != size.Item2).ToArray();
+                if (!turnable.Any(flag => flag))
+                    turnable = null;
+            }
+
+            // The least width the used box can have: each rectangle at its narrower side when it may rotate.
+            var widest = scaled.Select((size, index) => turnable != null && turnable[index] ? Math.Min(size.Item1, size.Item2) : size.Item1).Max();
             var widths = new SortedSet<int> { gridWidth };
             var span = gridWidth - widest;
             var steps = Math.Max(1, Math.Min(span, maximumWidths - 1));
             for (var step = 0; step <= steps; step++)
                 widths.Add(widest + (int)((long)span * step / steps));
+            if (turnable != null)
+            {
+                // Narrow sides side by side: the width a column of rotated strips needs.
+                var narrow = scaled.Select((size, index) => turnable[index] ? Math.Min(size.Item1, size.Item2) : size.Item1).Sum();
+                if (narrow >= widest && narrow <= gridWidth)
+                    widths.Add(narrow);
+            }
 
             long bestArea = long.MaxValue;
             var orders = Enumerable.Range(0, 3).Select(mode => OrderBy(scaled, mode)).ToArray();
@@ -422,15 +503,18 @@ namespace Editors.PackOptimizer.Core
                     if (budget is { Exceeded: true })
                         break;
 
+                    if (attempt == 0 && turnable != null)
+                        continue;
                     var order = orders[attempt == 0 ? 0 : (attempt - 1) / 3];
                     (int X, int Y)[] trial;
+                    var trialRotated = turnable == null ? null : new bool[scaled.Count];
                     var fits = attempt == 0
                         ? TryShelf(scaled, order, width, gridHeight, out trial)
                         : ((attempt - 1) % 3) switch
                         {
-                            0 => TryMaxRects(scaled, order, width, gridHeight, false, budget, out trial),
-                            1 => TryMaxRects(scaled, order, width, gridHeight, true, budget, out trial),
-                            _ => TrySkyline(scaled, order, width, gridHeight, budget, out trial),
+                            0 => TryMaxRects(scaled, order, width, gridHeight, false, budget, out trial, turnable, trialRotated),
+                            1 => TryMaxRects(scaled, order, width, gridHeight, true, budget, out trial, turnable, trialRotated),
+                            _ => TrySkyline(scaled, order, width, gridHeight, budget, out trial, turnable, trialRotated),
                         };
                     if (!fits)
                         continue;
@@ -438,8 +522,9 @@ namespace Editors.PackOptimizer.Core
                     int right = 0, bottom = 0;
                     for (var index = 0; index < trial.Length; index++)
                     {
-                        right = Math.Max(right, trial[index].X + scaled[index].Item1);
-                        bottom = Math.Max(bottom, trial[index].Y + scaled[index].Item2);
+                        var turned = trialRotated != null && trialRotated[index];
+                        right = Math.Max(right, trial[index].X + (turned ? scaled[index].Item2 : scaled[index].Item1));
+                        bottom = Math.Max(bottom, trial[index].Y + (turned ? scaled[index].Item1 : scaled[index].Item2));
                     }
 
                     if (trim(right * unit, bottom * unit) is not { } canvas)
@@ -452,6 +537,11 @@ namespace Editors.PackOptimizer.Core
                     trimmedWidth = canvas.Width;
                     trimmedHeight = canvas.Height;
                     positions = trial.Select(position => (position.X * unit, position.Y * unit)).ToArray();
+                    if (rotated != null)
+                    {
+                        for (var index = 0; index < rotated.Length; index++)
+                            rotated[index] = trialRotated != null && trialRotated[index];
+                    }
                 }
             }
 
@@ -502,15 +592,15 @@ namespace Editors.PackOptimizer.Core
 
             public void Restore(MaxRectsState other) => free = new List<Free>(other.free);
 
-            public bool TryPlace(int width, int height, out int x, out int y)
+            // Scans the free rectangles for a width x height rectangle (best short side fit, or best area fit);
+            // found is the index of the best free rectangle, scores its primary and secondary key.
+            private void Search(int width, int height, ref int found, ref long bestPrimary, ref long bestSecondary, out bool any)
             {
-                x = y = 0;
-                var found = -1;
-                long bestPrimary = long.MaxValue, bestSecondary = long.MaxValue;
+                any = false;
                 for (var index = 0; index < free.Count; index++)
                 {
                     if (budget != null && ++budget.Operations > budget.MaximumOperations)
-                        return false;
+                        return;
 
                     var rect = free[index];
                     if (rect.W < width || rect.H < height)
@@ -538,10 +628,46 @@ namespace Editors.PackOptimizer.Core
                         found = index;
                         bestPrimary = primary;
                         bestSecondary = secondary;
+                        any = true;
+                    }
+                }
+            }
+
+            public bool TryPlace(int width, int height, out int x, out int y)
+                => TryPlace(width, height, false, out x, out y, out _);
+
+            // canRotate: the rectangle may also be placed as height x width; that orientation is taken only
+            // when its free rectangle scores strictly better, so ties keep the unrotated one. The returned
+            // x, y is the top-left of the footprint that was placed.
+            public bool TryPlace(int width, int height, bool canRotate, out int x, out int y, out bool rotated)
+            {
+                x = y = 0;
+                rotated = false;
+                var found = -1;
+                long bestPrimary = long.MaxValue, bestSecondary = long.MaxValue;
+                Search(width, height, ref found, ref bestPrimary, ref bestSecondary, out var plainFound);
+                if (budget is { Exceeded: true })
+                    return false;
+                if (canRotate && width != height)
+                {
+                    var turnedIndex = -1;
+                    long turnedPrimary = long.MaxValue, turnedSecondary = long.MaxValue;
+                    Search(height, width, ref turnedIndex, ref turnedPrimary, ref turnedSecondary, out var turnedHas);
+                    if (budget is { Exceeded: true })
+                        return false;
+                    // Strictly better than the unrotated placement, else the unrotated one stays.
+                    if (turnedHas &&
+                        (!plainFound || turnedPrimary < bestPrimary ||
+                         (turnedPrimary == bestPrimary && turnedSecondary < bestSecondary)))
+                    {
+                        found = turnedIndex;
+                        (width, height) = (height, width);
+                        rotated = true;
+                        plainFound = true;
                     }
                 }
 
-                if (found < 0)
+                if (!plainFound)
                     return false;
 
                 x = free[found].X;

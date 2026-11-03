@@ -115,7 +115,7 @@ namespace Editors.PackOptimizer.Core
             var height = chart.LayoutHeight / unit;
             var mask = new SharedRepackMask(width, height);
             // A tuple without its cell grid (hand-built) keeps the rectangle.
-            if (tuple.CellChart.Length != tuple.GridX * tuple.GridY || tuple.CellChart.Length == 0)
+            if (chart.OwnCells == null && (tuple.CellChart.Length != tuple.GridX * tuple.GridY || tuple.CellChart.Length == 0))
             {
                 fallbacks++;
                 return SharedRepackMask.Filled(width, height);
@@ -123,27 +123,38 @@ namespace Editors.PackOptimizer.Core
 
             var cell = tuple.Cell;
             var gutter = tuple.Gutter;
-            for (var y = chart.CellY0; y <= chart.CellY1; y++)
+            void AddCell(int x, int y)
             {
-                for (var x = chart.CellX0; x <= chart.CellX1; x++)
+                var floorX = SharedRepackMaskClampsToTexture ? 0 : int.MinValue;
+                var ceilX = SharedRepackMaskClampsToTexture ? tuple.ReferenceWidth : int.MaxValue;
+                var ceilY = SharedRepackMaskClampsToTexture ? tuple.ReferenceHeight : int.MaxValue;
+                var left = Math.Max(Math.Max(floorX, x * cell - gutter), chart.X0);
+                var top = Math.Max(Math.Max(floorX, y * cell - gutter), chart.Y0);
+                var right = Math.Min(Math.Min(ceilX, (x + 1) * cell + gutter), chart.X0 + chart.Width);
+                var bottom = Math.Min(Math.Min(ceilY, (y + 1) * cell + gutter), chart.Y0 + chart.Height);
+                if (right <= left || bottom <= top)
+                    return;
+
+                var first = (left - chart.X0) / unit;
+                var last = (right - 1 - chart.X0) / unit;
+                for (var row = (top - chart.Y0) / unit; row <= (bottom - 1 - chart.Y0) / unit; row++)
+                    mask.SetRange(row, first, last + 1);
+            }
+
+            if (chart.OwnCells != null)
+            {
+                foreach (var own in chart.OwnCells)
+                    AddCell(own % tuple.GridX, own / tuple.GridX);
+            }
+            else
+            {
+                for (var y = chart.CellY0; y <= chart.CellY1; y++)
                 {
-                    if (tuple.CellChart[y * tuple.GridX + x] != chart.Id)
-                        continue;
-
-                    var floorX = SharedRepackMaskClampsToTexture ? 0 : int.MinValue;
-                    var ceilX = SharedRepackMaskClampsToTexture ? tuple.ReferenceWidth : int.MaxValue;
-                    var ceilY = SharedRepackMaskClampsToTexture ? tuple.ReferenceHeight : int.MaxValue;
-                    var left = Math.Max(Math.Max(floorX, x * cell - gutter), chart.X0);
-                    var top = Math.Max(Math.Max(floorX, y * cell - gutter), chart.Y0);
-                    var right = Math.Min(Math.Min(ceilX, (x + 1) * cell + gutter), chart.X0 + chart.Width);
-                    var bottom = Math.Min(Math.Min(ceilY, (y + 1) * cell + gutter), chart.Y0 + chart.Height);
-                    if (right <= left || bottom <= top)
-                        continue;
-
-                    var first = (left - chart.X0) / unit;
-                    var last = (right - 1 - chart.X0) / unit;
-                    for (var row = (top - chart.Y0) / unit; row <= (bottom - 1 - chart.Y0) / unit; row++)
-                        mask.SetRange(row, first, last + 1);
+                    for (var x = chart.CellX0; x <= chart.CellX1; x++)
+                    {
+                        if (tuple.CellChart[y * tuple.GridX + x] == chart.Id)
+                            AddCell(x, y);
+                    }
                 }
             }
 

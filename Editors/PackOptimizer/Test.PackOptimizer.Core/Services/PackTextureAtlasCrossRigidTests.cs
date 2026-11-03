@@ -1,4 +1,4 @@
-using System.Collections;
+﻿using System.Collections;
 using System.Reflection;
 using System.Text;
 using System.Xml;
@@ -33,6 +33,184 @@ namespace Test.PackOptimizer.Core
                        BindingFlags.NonPublic)
                    ?? throw new InvalidOperationException(
                        $"{name} was not found.");
+        }
+
+        private static List<(int Width, int Height)> GetExtraBasisCanvases(
+            List<(int Width, int Height)> sizes, int maximumWidth, int maximumHeight, int cell, int potWidth, int potHeight)
+            => (List<(int Width, int Height)>)GetStaticMethod("GetSharedRepackExtraBasisCanvases")
+                .Invoke(null, [sizes, maximumWidth, maximumHeight, cell, potWidth, potHeight])!;
+
+        // The page loop's basis search on rectangles: the winner basis first, an extra basis replaces it
+        // only when its cut canvas is strictly smaller.
+        private static (int Width, int Height, (int X, int Y)[] Positions, (int Width, int Height) Basis) PackOnBases(
+            List<(int Width, int Height)> sizes, int cell, int potWidth, int potHeight, int maximumSide)
+        {
+            Func<int, int, (int Width, int Height)?> trim = (right, bottom) => (right, bottom);
+            Assert.That(Editors.PackOptimizer.Core.SharedRepackRectPacker.TryPackMinimumTrimmedCanvas(
+                sizes, cell, potWidth, potHeight, trim, 32, null,
+                out var bestWidth, out var bestHeight, out var bestPositions), Is.True);
+            var basis = (potWidth, potHeight);
+            foreach (var extra in GetExtraBasisCanvases(sizes, maximumSide, maximumSide, cell, potWidth, potHeight))
+            {
+                if (Editors.PackOptimizer.Core.SharedRepackRectPacker.TryPackMinimumTrimmedCanvas(
+                        sizes, cell, extra.Width, extra.Height, trim, 32, null,
+                        out var width, out var height, out var positions) &&
+                    (long)width * height < (long)bestWidth * bestHeight)
+                {
+                    (bestWidth, bestHeight, bestPositions, basis) = (width, height, positions, extra);
+                }
+            }
+
+            return (bestWidth, bestHeight, bestPositions, basis);
+        }
+
+        [Test]
+        public void SharedRepack_BasisCanvases_AreBoundedOrderedAndExcludeTheWinner()
+        {
+            var sizes = new List<(int Width, int Height)> { (1024, 480), (256, 304) };
+            var extras = GetExtraBasisCanvases(sizes, 4096, 4096, 32, 1024, 1024);
+
+            Assert.That(extras, Is.EqualTo(new[] { (1024, 512), (2048, 512), (2048, 1024), (1024, 2048), (4096, 512) }));
+            Assert.That(extras, Does.Not.Contain((1024, 1024)));
+            Assert.That(GetExtraBasisCanvases(sizes, 4096, 4096, 32, 1024, 1024), Is.EqualTo(extras));
+            // The side limits bound the basis.
+            Assert.That(GetExtraBasisCanvases(sizes, 1024, 1024, 32, 1024, 1024), Is.EqualTo(new[] { (1024, 512) }));
+            Assert.That(GetExtraBasisCanvases(sizes, 1024, 512, 32, 1024, 512), Is.Empty);
+        }
+
+        [Test]
+        public void SharedRepack_BasisCanvases_SteedLikeChartsTrimWiderAndSmallerOnAWideBasis()
+        {
+            var sizes = new List<(int Width, int Height)> { (1024, 480), (256, 304) };
+            var winner = Editors.PackOptimizer.Core.SharedRepackRectPacker.TryPackMinimumTrimmedCanvas(
+                sizes, 16, 1024, 1024, (right, bottom) => (right, bottom), 32, null,
+                out var winnerWidth, out var winnerHeight, out _);
+            var result = PackOnBases(sizes, 16, 1024, 1024, 4096);
+
+            Assert.That(winner, Is.True);
+            Assert.That(winnerWidth, Is.LessThanOrEqualTo(1024));
+            Assert.That((long)result.Width * result.Height, Is.LessThan((long)winnerWidth * winnerHeight));
+            Assert.That(result.Width, Is.GreaterThan(1024));
+            Assert.That(result.Basis, Is.Not.EqualTo((1024, 1024)));
+        }
+
+        [Test]
+        public void SharedRepack_BasisCanvases_GashnagLikeChartsTrimTallerAndSmallerOnATallBasis()
+        {
+            var sizes = new List<(int Width, int Height)> { (192, 1024), (176, 144) };
+            var winner = Editors.PackOptimizer.Core.SharedRepackRectPacker.TryPackMinimumTrimmedCanvas(
+                sizes, 16, 512, 1024, (right, bottom) => (right, bottom), 32, null,
+                out var winnerWidth, out var winnerHeight, out _);
+            var result = PackOnBases(sizes, 16, 512, 1024, 4096);
+
+            Assert.That(winner, Is.True);
+            Assert.That(result.Height, Is.GreaterThan(1024));
+            Assert.That((long)result.Width * result.Height, Is.LessThan((long)winnerWidth * winnerHeight));
+        }
+
+        [Test]
+        public void SharedRepack_Group_CutsASteedLikePageOnAWideBasis()
+        {
+            // 1024x480 + 256x320 pack to 1024x800 on the squarest 1024x1024; 2048x512 cuts them to ~1296x512.
+            var tuple = SrChartTuple(2048, 2048, copy: false, (1024, 480), (256, 320));
+
+            var pages = SrPackGroup(tuple, 4096, 1L << 60, out var split);
+
+            var page = pages.Single();
+            Assert.That(Get<int>(page, "LayoutWidth"), Is.GreaterThan(1024));
+            Assert.That((long)Get<int>(page, "LayoutWidth") * Get<int>(page, "LayoutHeight"), Is.LessThan(1024L * 800));
+            Assert.That(Get<int>(page, "SimCanvasWidth") * Get<int>(page, "SimCanvasHeight"), Is.GreaterThan(0));
+            Assert.That(Get<IList>(split, "CanvasBasisNotes"), Has.Count.EqualTo(1));
+            Assert.That((string)Get<IList>(split, "CanvasBasisNotes")[0]!, Does.Contain("instead of 1024x1024"));
+        }
+
+        [Test]
+        public void SharedRepack_Group_CutsAGashnagLikePageOnATallBasis()
+        {
+            // 192x1024 + 160x160 pack to 352x1024 on 512x1024; 256x2048 cuts them to ~192x1184.
+            var tuple = SrChartTuple(2048, 2048, copy: false, (192, 1024), (160, 160));
+
+            var pages = SrPackGroup(tuple, 4096, 1L << 60, out var split);
+
+            var page = pages.Single();
+            Assert.That(Get<int>(page, "LayoutHeight"), Is.GreaterThan(1024));
+            Assert.That((long)Get<int>(page, "LayoutWidth") * Get<int>(page, "LayoutHeight"), Is.LessThan(352L * 1024));
+            Assert.That(Get<IList>(split, "CanvasBasisNotes"), Has.Count.EqualTo(1));
+        }
+
+        [Test]
+        public void SharedRepack_BasisSearch_CachedResultsEqualTheUncachedSearch()
+        {
+            var sizes = new List<(int Width, int Height)> { (1024, 480), (256, 304) };
+            Func<int, int, (int Width, int Height)?> trim = (right, bottom) => (right, bottom);
+            var method = GetStaticMethod("SearchSharedRepackBasisRect");
+            object?[] Args(bool cacheable) => [sizes, 16, 2048, 512, trim, new List<(int X, int Y)> { (0, 0) }, cacheable];
+            var first = method.Invoke(null, Args(true))!;
+            var cached = method.Invoke(null, Args(true))!;
+            var fresh = method.Invoke(null, Args(false))!;
+
+            foreach (var name in new[] { "Ok", "Width", "Height" })
+            {
+                Assert.That(Get<object>(cached, name), Is.EqualTo(Get<object>(fresh, name)));
+                Assert.That(Get<object>(first, name), Is.EqualTo(Get<object>(fresh, name)));
+            }
+
+            Assert.That(Get<(int X, int Y)[]>(cached, "Positions"), Is.EqualTo(Get<(int X, int Y)[]>(fresh, "Positions")));
+        }
+
+        [TestCase(1024, 480, 256, 320)]
+        [TestCase(192, 1024, 160, 160)]
+        [TestCase(512, 512, 512, 256)]
+        [TestCase(768, 256, 256, 768)]
+        public void SharedRepack_Group_TheBasisMaskMarginNeverChangesTheCutCanvasOfSmallPages(
+            int firstWidth, int firstHeight, int secondWidth, int secondHeight)
+        {
+            var margin = GetServiceType().GetField("SharedRepackBasisMaskMarginPercent", BindingFlags.NonPublic | BindingFlags.Static)!;
+            var previous = (int)margin.GetValue(null)!;
+            try
+            {
+                (int, int) Layout(int percent)
+                {
+                    margin.SetValue(null, percent);
+                    var tuple = SrChartTuple(2048, 2048, copy: false, (firstWidth, firstHeight), (secondWidth, secondHeight));
+                    var page = SrPackGroup(tuple, 4096, 1L << 60, out _).Single();
+                    return (Get<int>(page, "LayoutWidth"), Get<int>(page, "LayoutHeight"));
+                }
+
+                Assert.That(Layout(previous), Is.EqualTo(Layout(int.MaxValue)));
+            }
+            finally
+            {
+                margin.SetValue(null, previous);
+            }
+        }
+
+        [Test]
+        public void SharedRepack_Group_KeepsTheWinnerBasisWhenNoBasisImproves()
+        {
+            var tuple = SrChartTuple(1024, 1024, copy: false, (256, 256), (256, 256));
+
+            var pages = SrPackGroup(tuple, 4096, 1L << 60, out var split);
+
+            var page = pages.Single();
+            Assert.That((Get<int>(page, "LayoutWidth"), Get<int>(page, "LayoutHeight")), Is.EqualTo((512, 256)));
+            Assert.That(Get<IList>(split, "CanvasBasisNotes"), Is.Empty);
+            Assert.That(Get<int>(page, "SimCanvasWidth") * Get<int>(page, "SimCanvasHeight"), Is.EqualTo(512 * 256));
+        }
+
+        [Test]
+        public void SharedRepack_BasisCanvases_KeepTheWinnerWhenNoBasisImproves()
+        {
+            // Two squares: every basis cuts to the chart itself, so the winner basis' layout stays.
+            var sizes = new List<(int Width, int Height)> { (256, 256), (256, 256) };
+            Func<int, int, (int Width, int Height)?> trim = (right, bottom) => (right, bottom);
+            Editors.PackOptimizer.Core.SharedRepackRectPacker.TryPackMinimumTrimmedCanvas(
+                sizes, 32, 512, 256, trim, 32, null, out var width, out var height, out var positions);
+            var result = PackOnBases(sizes, 32, 512, 256, 4096);
+
+            Assert.That(result.Basis, Is.EqualTo((512, 256)));
+            Assert.That((result.Width, result.Height), Is.EqualTo((width, height)));
+            Assert.That(result.Positions, Is.EqualTo(positions));
         }
 
         private static MethodInfo GetStaticMethod(string name)
@@ -9806,6 +9984,14 @@ oatlas_{index}.wsmodel",
             return new ActionDisposable(() => field.SetValue(null, false));
         }
 
+        // These tests pin the merged-chart / tight-piece layouts and pages of earlier output versions.
+        private static IDisposable DisableIslandPieces()
+        {
+            var field = GetServiceType().GetField("SharedRepackIslandPiecesDisabled", BindingFlags.NonPublic | BindingFlags.Static)!;
+            field.SetValue(null, true);
+            return new ActionDisposable(() => field.SetValue(null, false));
+        }
+
         private sealed class ActionDisposable(Action dispose) : IDisposable
         {
             public void Dispose() => dispose();
@@ -9814,6 +10000,9 @@ oatlas_{index}.wsmodel",
         [Test]
         public void SharedRepack_Canvas_IsCutToThePackedCharts_AndStillSamplesTheSameColours()
         {
+            using var noIslands = DisableIslandPieces();
+            // These pin the unrotated layouts (rotation has its own tests).
+            using var unrotated = RotationDisabled();
             var world = BuildMaxRectsWinsSrWorld();
 
             var result = world.Run(minimumSaving: 1, minimumGroupSaving: 1);
@@ -9855,6 +10044,152 @@ oatlas_{index}.wsmodel",
             return new ActionDisposable(() => field.SetValue(null, false));
         }
 
+        // Charts may be packed turned 90 degrees while the test runs unless disabled.
+        private static IDisposable RotationDisabled()
+        {
+            var field = GetServiceType().GetField("SharedRepackRotationDisabled", BindingFlags.NonPublic | BindingFlags.Static)!;
+            field.SetValue(null, true);
+            return new ActionDisposable(() => field.SetValue(null, false));
+        }
+
+        // A tall strip (one block wide, nine tall) and a wide strip (nine wide, one tall) far apart: side by
+        // side or stacked they need a big page, with the wide strip turned they form a thin page.
+        private static SrWorld BuildTwoStripsSrWorld()
+        {
+            var world = new SrWorld();
+            world.AddTexture("textures\\sr_b1.dds", 1024, "BC1", true, 1);
+            world.AddTexture("textures\\sr_n1.dds", 512, "BC3", false, 2);
+            world.Fixture.AddMaterial(SrMaterialPath("m1"), (SrBase, "textures\\sr_b1.dds"), (SrNormal, "textures\\sr_n1.dds"));
+            var m1 = SrMaterialPath("m1");
+            var lod0 = new[]
+            {
+                (m1, SrBlocks(
+                    (1, 1), (1, 2), (1, 3), (1, 4), (1, 5), (1, 6), (1, 7), (1, 8), (1, 9),
+                    (4, 13), (5, 13), (6, 13), (7, 13), (8, 13), (9, 13), (10, 13), (11, 13), (12, 13))),
+            };
+            world.AddModel(SrRigid, SrWs, SrRoot, SrRigidFactory(lod0), [[m1]]);
+            return world;
+        }
+
+        [TestCase(ModelMaterialEnum.weighted, true)]
+        [TestCase(ModelMaterialEnum.weighted_skin, true)]
+        [TestCase(ModelMaterialEnum.default_type, true)]
+        [TestCase(ModelMaterialEnum.unlit, true)]
+        [TestCase(ModelMaterialEnum.decal_dirtmap, false)]
+        [TestCase(ModelMaterialEnum.tiled_dirtmap, false)]
+        [TestCase(ModelMaterialEnum.terrain_blend, false)]
+        [TestCase(ModelMaterialEnum.tree, false)]
+        public void SharedRepack_Rotation_EmbeddedMaterialTypeAllowList(ModelMaterialEnum type, bool allowed)
+            => Assert.That(PackTextureAtlasBatchService.IsSharedRepackRotationAllowedEmbeddedType(type), Is.EqualTo(allowed));
+
+        [Test]
+        public void SharedRepack_Rotation_ADirectEmbeddedWeightedPartRotatesItsStrip()
+        {
+            var world = new SrWorld();
+            world.AddTexture("textures\\sr_b1.dds", 1024, "BC1", true, 1);
+            world.AddTexture("textures\\sr_n1.dds", 512, "BC3", false, 2);
+            Func<RmvFile> factory = () =>
+            {
+                var model = CreateUvPart(SrBlocks(
+                    (1, 1), (1, 2), (1, 3), (1, 4), (1, 5), (1, 6), (1, 7), (1, 8), (1, 9),
+                    (4, 13), (5, 13), (6, 13), (7, 13), (8, 13), (9, 13), (10, 13), (11, 13), (12, 13)));
+                var material = new WeightedMaterial
+                {
+                    BinaryVertexFormat = VertexFormat.Weighted, MaterialId = ModelMaterialEnum.weighted, ModelName = "embedded",
+                };
+                material.SetTexture(TextureType.BaseColour, "textures\\sr_b1.dds");
+                material.SetTexture(TextureType.Normal, "textures\\sr_n1.dds");
+                model.Material = material;
+                return CreateSingleLodRigid(RmvVersionEnum.RMV2_V8, model);
+            };
+            world.AddDirectModel(SrRigid, SrRoot, factory);
+            var result = world.Run(minimumSaving: 1, minimumGroupSaving: 1);
+
+            Assert.That(Get<int>(result, "Built"), Is.EqualTo(1), SrSkips(result));
+            var group = Get<IEnumerable>(SrBuilt(result).Single(), "Groups").Cast<object>().Single();
+            Assert.That(Get<string>(group, "Status"), Does.Contain("[rotated 1 chart(s)]"));
+            Assert.That(Get<int>(result, "FailedPixelCheck"), Is.Zero);
+        }
+
+        private static (int Width, int Height) SrPageSize(SrWorld world, string slotName)
+        {
+            var page = world.Fixture.Output
+                .Single(pair => pair.Key.Contains("_repack_") && pair.Key.Contains(slotName, StringComparison.OrdinalIgnoreCase) &&
+                                pair.Key.EndsWith(".dds", StringComparison.OrdinalIgnoreCase));
+            return (BitConverter.ToInt32(page.Value, 16), BitConverter.ToInt32(page.Value, 12));
+        }
+
+        [Test]
+        public void SharedRepack_Rotation_TurnsAStripAndEveryTexelIncludingLowerMipsLandsAtTheMappedPlace()
+        {
+            var world = BuildTwoStripsSrWorld();
+            var result = world.Run(minimumSaving: 1, minimumGroupSaving: 1);
+
+            Assert.That(Get<int>(result, "Built"), Is.EqualTo(1), SrSkips(result));
+            Assert.That(Get<int>(result, "FailedPixelCheck"), Is.Zero);
+            var group = Get<IEnumerable>(SrBuilt(result).Single(), "Groups").Cast<object>().Single();
+            Assert.That(Get<string>(group, "Status"), Does.Contain("[rotated 1 chart(s)]"));
+            var (samples, max) = AssertSrPixels(
+                world, SrRigid, SrWs, BuildTwoStripsSrWorld().Rigids[SrRigid], new Dictionary<string, int> { [SrBase] = 1, [SrNormal] = 2 });
+            Assert.That(samples, Is.GreaterThan(0));
+            Assert.That(max, Is.LessThanOrEqualTo(12));
+            Assert.That(SrValidate(world), Is.Empty);
+            Assert.That(Get<IEnumerable>(result, "ValidationErrors").Cast<object>(), Is.Empty);
+            Assert.That(BuildSharedRepackSection(Enabled(world)), Does.Contain("Rotated charts"));
+
+            // Lower mip levels of the rotated page: the block colour at the mapped place, mips 1..3.
+            var rotatedPage = world.Fixture.Output.Single(pair => pair.Key.Contains("_repack_base_colour", StringComparison.OrdinalIgnoreCase) &&
+                                                                  pair.Key.EndsWith(".dds", StringComparison.OrdinalIgnoreCase)).Value;
+            var rigid = (RmvFile)Get<IDictionary>(world.State, "RigidModels")[SrRigid]!;
+            var before = BuildTwoStripsSrWorld().Rigids[SrRigid]();
+            var material = SrWsMaterial(world.State, SrWs, 0, 0);
+            var checkedAtMip = 0;
+            for (var level = 1; level <= 3; level++)
+            {
+                var (levelBgra, levelWidth, levelHeight) = DecodeDdsLevel(rotatedPage, level);
+                var oldMesh = before.ModelList[0][0].Mesh;
+                var newMesh = rigid.ModelList[0][0].Mesh;
+                for (var index = 0; index < oldMesh.IndexList.Length; index += 3)
+                {
+                    double ou = 0, ov = 0, nu = 0, nv = 0;
+                    for (var corner = 0; corner < 3; corner++)
+                    {
+                        var vertex = oldMesh.IndexList[index + corner];
+                        ou += oldMesh.VertexList[vertex].Uv.X / 3.0;
+                        ov += oldMesh.VertexList[vertex].Uv.Y / 3.0;
+                        nu += newMesh.VertexList[vertex].Uv.X / 3.0;
+                        nv += newMesh.VertexList[vertex].Uv.Y / 3.0;
+                    }
+
+                    var (r, g, b) = SrColour(1, (int)(ou * 16), (int)(ov * 16));
+                    var x = Math.Clamp((int)(nu * levelWidth), 0, levelWidth - 1);
+                    var y = Math.Clamp((int)(nv * levelHeight), 0, levelHeight - 1);
+                    var pixel = (y * levelWidth + x) * 4;
+                    var error = new[] { Math.Abs(levelBgra[pixel] - b), Math.Abs(levelBgra[pixel + 1] - g), Math.Abs(levelBgra[pixel + 2] - r) }.Max();
+                    Assert.That(error, Is.LessThanOrEqualTo(24), $"mip {level} triangle {index / 3} of {material}");
+                    checkedAtMip++;
+                }
+            }
+
+            Assert.That(checkedAtMip, Is.GreaterThan(0));
+        }
+
+        [Test]
+        public void SharedRepack_Rotation_WhenDisabledKeepsTheUnrotatedPageAndRotationShrinksIt()
+        {
+            var turned = BuildTwoStripsSrWorld();
+            turned.Run(minimumSaving: 1, minimumGroupSaving: 1);
+            var turnedSize = SrPageSize(turned, "base_colour");
+
+            using var off = RotationDisabled();
+            var plain = BuildTwoStripsSrWorld();
+            var result = plain.Run(minimumSaving: 1, minimumGroupSaving: 1);
+            var group = Get<IEnumerable>(SrBuilt(result).Single(), "Groups").Cast<object>().Single();
+            Assert.That(Get<string>(group, "Status"), Does.Not.Contain("rotated"));
+            var plainSize = SrPageSize(plain, "base_colour");
+            Assert.That((long)turnedSize.Width * turnedSize.Height, Is.LessThan((long)plainSize.Width * plainSize.Height));
+        }
+
         // An L-shaped island (an arm of five blocks along the top and one down the left) whose bounding
         // rectangle has a big hole, plus three small islands far away in the UV that fit into the hole.
         private static SrWorld BuildInterlockingChartsSrWorld()
@@ -9877,6 +10212,7 @@ oatlas_{index}.wsmodel",
         [Test]
         public void SharedRepack_MaskPacking_NestsASmallChartInAnLShapeAndStillSamplesTheSameColours()
         {
+            using var noIslands = DisableIslandPieces();
             var world = BuildInterlockingChartsSrWorld();
 
             var result = world.Run(minimumSaving: 1, minimumGroupSaving: 1);
@@ -9914,6 +10250,7 @@ oatlas_{index}.wsmodel",
         [Test]
         public void SharedRepack_MaskPacking_WhenDisabledKeepsTheRectangleLayout()
         {
+            using var noIslands = DisableIslandPieces();
             using var rectangles = MaskPackingDisabled();
             var world = BuildInterlockingChartsSrWorld();
 
@@ -9932,6 +10269,7 @@ oatlas_{index}.wsmodel",
         [Test]
         public void SharedRepack_MaskPacking_MasksThatOverlapFailThePlanWithAnInternalError()
         {
+            using var noIslands = DisableIslandPieces();
             var world = BuildInterlockingChartsSrWorld();
             var checkedPages = 0;
             object result = null!;
@@ -10026,6 +10364,7 @@ oatlas_{index}.wsmodel",
         [Test]
         public void SharedRepack_PixelRetry_BansTheMaskPackingFirstAndKeepsThePadding()
         {
+            using var noIslands = DisableIslandPieces();
             var plans = new List<(string Variant, bool Masks, bool MaskBanned, bool TrimmedBanned)>();
             var result = RunSharedRepackMaskPackingFailures(1, plans, out var world);
 
@@ -10045,6 +10384,7 @@ oatlas_{index}.wsmodel",
         [Test]
         public void SharedRepack_PixelRetry_BansTheSmallestCutCanvasAfterTheMaskPacking()
         {
+            using var noIslands = DisableIslandPieces();
             var plans = new List<(string Variant, bool Masks, bool MaskBanned, bool TrimmedBanned)>();
             var result = RunSharedRepackMaskPackingFailures(3, plans, out var world);
 
@@ -10715,7 +11055,22 @@ oatlas_{index}.wsmodel",
                     var charts = Get<IEnumerable>(Get<IEnumerable>(plan, "Pages").Cast<object>().First(), "Charts")
                         .Cast<object>().ToList();
                     var property = charts[^1].GetType().GetProperty("PackX", AnyInstance)!;
-                    property.SetValue(charts[^1], (int)property.GetValue(charts[^1])! + 16);
+                    // The page is cut tight, so a shift would leave it or overlap: swap the positions of two
+                    // charts of the same size instead (or shift when none has a twin).
+                    var packXProperty = property;
+                    var twin = charts.Take(charts.Count - 1).FirstOrDefault(other =>
+                        Get<int>(other, "LayoutWidth") == Get<int>(charts[^1], "LayoutWidth") &&
+                        Get<int>(other, "LayoutHeight") == Get<int>(charts[^1], "LayoutHeight"));
+                    if (twin != null)
+                    {
+                        var packXValue = (int)packXProperty.GetValue(charts[^1])!;
+                        packXProperty.SetValue(charts[^1], (int)packXProperty.GetValue(twin)!);
+                        packXProperty.SetValue(twin, packXValue);
+                    }
+                    else
+                    {
+                        packXProperty.SetValue(charts[^1], (int)packXProperty.GetValue(charts[^1])! + 16);
+                    }
                 },
                 () => result = world.Run());
 
@@ -11205,6 +11560,7 @@ oatlas_{index}.wsmodel",
         [Test]
         public void SharedRepack_TextureVariants_OnePartTwoWsModels_KeepOneUvTransformAndTwoBasePages()
         {
+            using var noIslands = DisableIslandPieces();
             var world = BuildVariantSrWorld();
 
             var result = world.Run();
@@ -11247,6 +11603,7 @@ oatlas_{index}.wsmodel",
         [Test]
         public void SharedRepack_TextureVariants_OtherPartsRegionOfTheVariantPageIsCroppedFromItsLayoutTexture()
         {
+            using var noIslands = DisableIslandPieces();
             var world = BuildVariantSrWorld();
 
             var result = world.Run();
@@ -18325,7 +18682,9 @@ oatlas_{index}.wsmodel",
         [Test]
         public void SharedRepack_Group_PacksWithMaxRectsWhenTheRowsNeedALargerCanvas()
         {
-            // Row packing needs 512x256 for these; MaxRects fits them on 256x256.
+            // Row packing needs 512x256 for these; MaxRects fits them on 256x256 (its 320x192 cut on a
+            // wider basis has fewer pixels, so that is the page).
+            using var unrotated = RotationDisabled();
             var tuple = SrChartTuple(1024, 1024, copy: false, (64, 160), (224, 96), (32, 192));
 
             var pages = SrPackGroup(tuple, 4096, 1L << 60, out _);
@@ -18333,7 +18692,7 @@ oatlas_{index}.wsmodel",
             var page = pages.Single();
             var width = Get<int>(page, "LayoutWidth");
             var height = Get<int>(page, "LayoutHeight");
-            Assert.That((width, height), Is.EqualTo((256, 256)));
+            Assert.That((width, height), Is.EqualTo((320, 192)));
             var charts = Get<IEnumerable>(page, "Charts").Cast<object>().ToList();
             Assert.That(charts, Has.Count.EqualTo(3));
             foreach (var chart in charts)
@@ -18471,13 +18830,14 @@ oatlas_{index}.wsmodel",
             return tuple;
         }
 
+        // Island pieces give a tight-pieces group the same pages, so the merged layout needs both off.
         private static void WithTightPiecesDisabled(Action test)
         {
             var field = GetServiceType().GetField("SharedRepackTightPiecesDisabled", BindingFlags.NonPublic | BindingFlags.Static)!;
             field.SetValue(null, true);
             try
             {
-                test();
+                WithIslandPiecesDisabled(test);
             }
             finally
             {
@@ -18517,10 +18877,10 @@ oatlas_{index}.wsmodel",
         }
 
         private static (SrWorld World, Func<RmvFile> Rigid) BuildTightSrWorld(
-            (double U0, double V0, double U1, double V1)[] rects, int lods = 1)
+            (double U0, double V0, double U1, double V1)[] rects, int lods = 1, bool owned = false)
         {
             var world = new SrWorld();
-            world.AddTexture(SrTightTexture, 2048, "BC1", true, 1);
+            world.AddTexture(SrTightTexture, 2048, "BC1", true, 1, owned);
             world.Fixture.AddMaterial(SrMaterialPath("mbig"), (SrBase, SrTightTexture));
             var mbig = SrMaterialPath("mbig");
             var triangles = rects.SelectMany(rect => UvQuad(rect.U0, rect.V0, rect.U1, rect.V1)).ToArray();
@@ -18804,7 +19164,12 @@ oatlas_{index}.wsmodel",
             Assert.That(Get<string?>(tuple, "TightInconsistent"), Does.Contain("more than one UV component"));
             Assert.That(Get<object?>(tuple, "TightCharts"), Is.Null);
 
-            // A group with such a tuple keeps the merged layout, whatever the pieces would have saved.
+            // A group with such a tuple keeps the merged layout, whatever the pieces would have saved
+            // (island pieces are a separate alternative: this tuple has none here).
+            tuple.GetType().GetProperty("IslandBuilt")!.SetValue(tuple, true);
+            var islandAlts = Get<Array>(tuple, "IslandAlts");
+            islandAlts.SetValue(null, 0);
+            islandAlts.SetValue(null, 1);
             var page = SrPackGroup(tuple, 4096, 1L << 60, out var split).Single();
             Assert.That(Get<IList>(page, "Charts"), Has.Count.EqualTo(1));
             Assert.That(Get<bool>(split, "TightInconsistent"), Is.True);
@@ -18977,6 +19342,165 @@ oatlas_{index}.wsmodel",
             Assert.That(tightBytes, Is.LessThan(mergedBytes));
             // Both LODs of the part use the same pieces.
             Assert.That(Get<int>(SrBuilt(firstResult).Single(), "Charts"), Is.EqualTo(2));
+        }
+
+        // --- Island pieces -----------------------------------------------------------------------
+        //
+        // An L: a column of 30 cells and a row of 30 cells whose end cells touch diagonally. The cell
+        // components are one 31x31 cell chart (544 px, a 1024x1024 page); the two islands share no vertex
+        // and no cell, so the island pieces are the column (64x512) and the row (512x64), which fit a
+        // 1024x512 page.
+
+        private static (double U0, double V0, double U1, double V1)[] SrLShapedIslands()
+        {
+            (double, double, double, double) Cells(int x0, int y0, int x1, int y1)
+                => ((x0 + 0.2) * 16 / 2048, (y0 + 0.2) * 16 / 2048, (x1 + 0.8) * 16 / 2048, (y1 + 0.8) * 16 / 2048);
+            return [Cells(5, 5, 5, 34), Cells(6, 35, 35, 35)];
+        }
+
+        private static void WithIslandPiecesDisabled(Action test)
+        {
+            var field = GetServiceType().GetField("SharedRepackIslandPiecesDisabled", BindingFlags.NonPublic | BindingFlags.Static)!;
+            field.SetValue(null, true);
+            try
+            {
+                test();
+            }
+            finally
+            {
+                field.SetValue(null, false);
+            }
+        }
+
+        [Test]
+        public void SharedRepack_IslandPieces_GroupUsesThemOnlyWhenTheirPagesAreSmaller()
+        {
+            using var powerOfTwo = PowerOfTwoCanvases();
+            var l = SrTightTuple(SrLShapedIslands());
+            Assert.That(Get<IList>(l, "Charts"), Has.Count.EqualTo(1));
+            Assert.That(Get<object?>(l, "TightCharts"), Is.Null);
+            var pages = SrPackGroup(l, 4096, 1L << 60, out var split);
+            var page = pages.Single();
+            Assert.That(Get<bool>(split, "IslandUsed"), Is.True);
+            Assert.That(Get<string>(split, "IslandRule"), Is.EqualTo("any-cell"));
+            Assert.That(Get<int>(split, "IslandPieces"), Is.EqualTo(2));
+            Assert.That(Get<int>(split, "IslandBaselineCharts"), Is.EqualTo(1));
+            Assert.That(Get<long>(split, "IslandSavedBytes"), Is.GreaterThan(0));
+            Assert.That(Get<IList>(l, "Charts"), Has.Count.EqualTo(2));
+            Assert.That(Get<IEnumerable>(page, "Charts").Cast<object>().Select(chart => Get<bool>(chart, "Piece")), Is.All.True);
+            Assert.That(
+                Math.Max(Get<int>(page, "LayoutWidth"), Get<int>(page, "LayoutHeight")), Is.LessThanOrEqualTo(1024));
+            Assert.That(
+                (long)Get<int>(page, "LayoutWidth") * Get<int>(page, "LayoutHeight"), Is.LessThan(1024L * 1024));
+
+            // Disabled, the L is the one merged chart on a 1024x1024 page.
+            WithIslandPiecesDisabled(() =>
+            {
+                var plain = SrTightTuple(SrLShapedIslands());
+                var plainPage = SrPackGroup(plain, 4096, 1L << 60, out var plainSplit).Single();
+                Assert.That(Get<bool>(plainSplit, "IslandTried"), Is.False);
+                Assert.That((Get<int>(plainPage, "LayoutWidth"), Get<int>(plainPage, "LayoutHeight")), Is.EqualTo((1024, 1024)));
+            });
+        }
+
+        [Test]
+        public void SharedRepack_IslandPieces_EndToEnd_BuildsPassesThePixelCheckAndSamplesTheSourceColours()
+        {
+            var (world, factory) = BuildTightSrWorld(SrLShapedIslands());
+            var result = world.Run();
+            Assert.That(Get<int>(result, "Built"), Is.EqualTo(1), SrSkips(result));
+            var built = SrBuilt(result).Single();
+            Assert.That(Get<int>(built, "Charts"), Is.EqualTo(2));
+            Assert.That(Get<long>(built, "Pieces"), Is.EqualTo(2));
+            Assert.That(Get<long>(built, "PiecesSampled"), Is.EqualTo(2));
+            // Every triangle, end to end, reads the texel it read before (the pixel check ran on the pages).
+            var (samples, max) = AssertSrPixels(world, SrRigid, SrWs, factory, SrBigSeeds);
+            Assert.That(samples, Is.EqualTo(4));
+            Assert.That(max, Is.LessThanOrEqualTo(12));
+            var report = BuildSharedRepackSection(Enabled(world));
+            Assert.That(report, Does.Contain("[island pieces (any-cell): 2 piece(s) instead of 1, pages -"));
+            Assert.That(report, Does.Contain("Island pieces (one piece per mesh UV island"));
+            Assert.That(report, Does.Contain("used by 1 built group(s)"));
+            Assert.That(SrValidate(world), Is.Empty);
+
+            // Smaller than the merged layout of the same group.
+            var (plainWorld, _) = BuildTightSrWorld(SrLShapedIslands());
+            object plainResult = null!;
+            WithIslandPiecesDisabled(() => plainResult = plainWorld.Run());
+            Assert.That(Get<int>(plainResult, "Built"), Is.EqualTo(1), SrSkips(plainResult));
+            Assert.That(Get<long>(built, "After"), Is.LessThan(Get<long>(SrBuilt(plainResult).Single(), "After")));
+        }
+
+        // The same L, 62 cells long: the merged chart needs the whole 2048 texture (the group saves nothing),
+        // the island pieces a 2048x1024 page. The group is built only with them, so the pack-size gate decides.
+        private static (double U0, double V0, double U1, double V1)[] SrLongLShapedIslands()
+        {
+            (double, double, double, double) Cells(int x0, int y0, int x1, int y1)
+                => ((x0 + 0.2) * 16 / 2048, (y0 + 0.2) * 16 / 2048, (x1 + 0.8) * 16 / 2048, (y1 + 0.8) * 16 / 2048);
+            return [Cells(5, 5, 5, 66), Cells(6, 67, 67, 67)];
+        }
+
+        [Test]
+        public void SharedRepack_IslandPieces_GroupEnabledOnlyByThem_VanillaOriginals_StaysUnbuilt()
+        {
+            using var powerOfTwo = PowerOfTwoCanvases();
+            WithReducedPaddingDisabled(() =>
+            {
+                // Without islands the group does not pay.
+                var (plainWorld, _) = BuildTightSrWorld(SrLongLShapedIslands(), owned: false);
+                object plainResult = null!;
+                WithIslandPiecesDisabled(() => plainResult = plainWorld.Run());
+                Assert.That(Get<int>(plainResult, "Built"), Is.Zero, SrSkips(plainResult));
+
+                // With them it would pay, but the vanilla original stays in the game: the pack would grow.
+                var (world, _) = BuildTightSrWorld(SrLongLShapedIslands(), owned: false);
+                var result = world.Run();
+                Assert.That(Get<int>(result, "Built"), Is.Zero, SrSkips(result));
+                Assert.That(world.Fixture.Output.Keys.Any(path => path.Contains("repack", StringComparison.OrdinalIgnoreCase)), Is.False);
+                var report = BuildSharedRepackSection(Enabled(world));
+                Assert.That(report, Does.Contain("Island pieces rejected by the pack-size gate"));
+                Assert.That(report, Does.Contain("1 group(s) (+"));
+            });
+        }
+
+        [Test]
+        public void SharedRepack_IslandPieces_GroupEnabledOnlyByThem_PackOwnedOriginals_IsBuilt()
+        {
+            using var powerOfTwo = PowerOfTwoCanvases();
+            WithReducedPaddingDisabled(() =>
+            {
+                var (plainWorld, _) = BuildTightSrWorld(SrLongLShapedIslands(), owned: true);
+                object plainResult = null!;
+                WithIslandPiecesDisabled(() => plainResult = plainWorld.Run());
+                Assert.That(Get<int>(plainResult, "Built"), Is.Zero, SrSkips(plainResult));
+
+                var (world, factory) = BuildTightSrWorld(SrLongLShapedIslands(), owned: true);
+                var result = world.Run();
+                Assert.That(Get<int>(result, "Built"), Is.EqualTo(1), SrSkips(result));
+                Assert.That(Get<int>(SrBuilt(result).Single(), "Charts"), Is.EqualTo(2));
+                var report = BuildSharedRepackSection(Enabled(world));
+                Assert.That(report, Does.Contain("[island pieces ("));
+                Assert.That(report, Does.Not.Contain("island pieces rejected"));
+                AssertSrPixels(world, SrRigid, SrWs, factory, SrBigSeeds);
+            });
+        }
+
+        [Test]
+        public void SharedRepack_IslandPieces_NotSmaller_IsByteIdenticalToTheEarlierLayout()
+        {
+            var (islands, _) = BuildTightSrWorld(SrSideBySideQuads());
+            var islandResult = islands.Run();
+            var (plain, _) = BuildTightSrWorld(SrSideBySideQuads());
+            object plainResult = null!;
+            WithIslandPiecesDisabled(() => plainResult = plain.Run());
+
+            Assert.That(Get<int>(islandResult, "Built"), Is.EqualTo(1), SrSkips(islandResult));
+            Assert.That(Get<int>(plainResult, "Built"), Is.EqualTo(1), SrSkips(plainResult));
+            Assert.That(islands.Fixture.Output.Keys.OrderBy(key => key, StringComparer.Ordinal),
+                Is.EqualTo(plain.Fixture.Output.Keys.OrderBy(key => key, StringComparer.Ordinal)));
+            foreach (var (path, bytes) in plain.Fixture.Output)
+                Assert.That(islands.Fixture.Output[path], Is.EqualTo(bytes), path);
+            Assert.That(BuildSharedRepackSection(Enabled(islands)), Does.Not.Contain("[island pieces"));
         }
 
         // A layout group of two tuples: part 0 (texture A) has merged components, part 1 (texture B) a single
@@ -20443,6 +20967,9 @@ oatlas_{index}.wsmodel",
             [48] = "16AFD48B29182B062A5395A8C9533AB89D5C5CD76D4E463392A3B16202ADEC9B",
             // 49: layout groups of the same textures that differ only in texture variants share one layout when that is smaller; the pinned stages do not include shared-repack output, so this is unchanged.
             [49] = "16AFD48B29182B062A5395A8C9533AB89D5C5CD76D4E463392A3B16202ADEC9B",
+            // 50: a shared-repack page's trimmed canvas is also searched on other power-of-two shapes of up to twice the area; the pinned stages do not include shared-repack output, so the hash is unchanged.
+            [50] = "16AFD48B29182B062A5395A8C9533AB89D5C5CD76D4E463392A3B16202ADEC9B",
+            [51] = "16AFD48B29182B062A5395A8C9533AB89D5C5CD76D4E463392A3B16202ADEC9B",
         };
 
         private static string ComputeOutputGoldenHash()
