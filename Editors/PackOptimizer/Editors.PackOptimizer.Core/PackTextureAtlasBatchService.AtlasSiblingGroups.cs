@@ -646,6 +646,7 @@
             state.AtlasValueGateExpectedArmyNetBcnBytesAccepted -=
                 entry.ExpectedArmyNetBcnBytes;
             state.AtlasValueGateExpectedDrawsAccepted -= entry.ExpectedArmyDrawsEliminated;
+            UndoAtlasRepackCharge(state, undo.RepackCharge);
             switch (entry.AcceptanceKind)
             {
                 case AtlasValueGateAcceptanceKind.TextureOnlyMerge:

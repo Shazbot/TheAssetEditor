@@ -1754,6 +1754,13 @@ namespace Editors.PackOptimizer.Core
         {
             state.AtlasValueGateBatchesRejected++;
             state.AtlasValueGateCandidatesRejected += plan.Candidates.Count;
+            if (rejectionReason.Contains(
+                    AtlasRepackChargeRejectionMarker,
+                    StringComparison.Ordinal))
+            {
+                state.AtlasRepackChargeGroupsRejected++;
+            }
+
             RecordAtlasValueGateRejected(state, residency);
 
             foreach (var candidate in plan.Candidates)
@@ -1863,6 +1870,7 @@ namespace Editors.PackOptimizer.Core
             state.AtlasValueGateExpectedArmyNetBcnBytesAccepted +=
                 residency.ExpectedArmyNetBcnBytes;
             state.AtlasValueGateExpectedDrawsAccepted += expectedArmyDrawsEliminated;
+            var repackCharge = RecordAtlasRepackChargeAccepted(state, batch, residency);
             RecordAtlasValueGateSourceTextureResidencyDiagnostics(
                 state,
                 residency.SourceTextureResidencyDiagnostics);
@@ -1930,7 +1938,8 @@ namespace Editors.PackOptimizer.Core
                     residency.RetiredSourceTextureCount,
                     residency.ScenarioDisplacedSourceTextureCount,
                     residency.ExpectedArmyRetiredSourceTextureCount,
-                    consolidatedTextureAssignments));
+                    consolidatedTextureAssignments,
+                    repackCharge));
 
             AddAtlasValueGateRewrittenReferences(
                 state,
@@ -2148,6 +2157,43 @@ namespace Editors.PackOptimizer.Core
             double combinedExpectedRetiredSourceBcnBytes,
             double acceptedNetBcnBytes,
             double sourceBcnBytes)
+            => EvaluateMarginalAtlasValueGateBudgetWithRepack(
+                scenarioResolved,
+                baseRawDrawsEliminated,
+                combinedRawDrawsEliminated,
+                baseExpectedArmyDrawsEliminated,
+                combinedExpectedArmyDrawsEliminated,
+                baseGeneratedBcnBytes,
+                baseRetiredSourceBcnBytes,
+                combinedGeneratedBcnBytes,
+                combinedRetiredSourceBcnBytes,
+                baseExpectedGeneratedBcnBytes,
+                baseExpectedRetiredSourceBcnBytes,
+                combinedExpectedGeneratedBcnBytes,
+                combinedExpectedRetiredSourceBcnBytes,
+                acceptedNetBcnBytes,
+                sourceBcnBytes,
+                0.0,
+                0.0);
+
+        private static AtlasValueGateBudgetDecision EvaluateMarginalAtlasValueGateBudgetWithRepack(
+            bool scenarioResolved,
+            int baseRawDrawsEliminated,
+            int combinedRawDrawsEliminated,
+            double baseExpectedArmyDrawsEliminated,
+            double combinedExpectedArmyDrawsEliminated,
+            double baseGeneratedBcnBytes,
+            double baseRetiredSourceBcnBytes,
+            double combinedGeneratedBcnBytes,
+            double combinedRetiredSourceBcnBytes,
+            double baseExpectedGeneratedBcnBytes,
+            double baseExpectedRetiredSourceBcnBytes,
+            double combinedExpectedGeneratedBcnBytes,
+            double combinedExpectedRetiredSourceBcnBytes,
+            double acceptedNetBcnBytes,
+            double sourceBcnBytes,
+            double marginalLostRepack,
+            double marginalExpectedLostRepack)
         {
             var marginalRawDraws = Math.Max(
                 0,
@@ -2164,12 +2210,14 @@ namespace Editors.PackOptimizer.Core
             var marginalExpectedRetired =
                 combinedExpectedRetiredSourceBcnBytes -
                 baseExpectedRetiredSourceBcnBytes;
-            var marginalGlobalCost = GetChargeableAtlasValueGateBytes(
+            var marginalGlobalCost = GetChargeableAtlasValueGateBytesWithRepack(
                 marginalGenerated,
-                marginalRetired);
-            var marginalExpectedCost = GetChargeableAtlasValueGateBytes(
+                marginalRetired,
+                marginalLostRepack);
+            var marginalExpectedCost = GetChargeableAtlasValueGateBytesWithRepack(
                 marginalExpectedGenerated,
-                marginalExpectedRetired);
+                marginalExpectedRetired,
+                marginalExpectedLostRepack);
             var baseNet = baseGeneratedBcnBytes - baseRetiredSourceBcnBytes;
             var combinedNet =
                 combinedGeneratedBcnBytes - combinedRetiredSourceBcnBytes;
@@ -2341,12 +2389,21 @@ namespace Editors.PackOptimizer.Core
             var marginalExpectedRetired =
                 combinedResidency.ExpectedArmyRetiredSourceBcnBytes -
                 baseResidency.ExpectedArmyRetiredSourceBcnBytes;
-            var marginalGlobalCost = GetChargeableAtlasValueGateBytes(
+            var marginalLostRepack = Math.Max(
+                0L,
+                combinedResidency.LostRepackBytes - baseResidency.LostRepackBytes);
+            var marginalExpectedLostRepack = Math.Max(
+                0.0,
+                combinedResidency.ExpectedArmyLostRepackBytes -
+                baseResidency.ExpectedArmyLostRepackBytes);
+            var marginalGlobalCost = GetChargeableAtlasValueGateBytesWithRepack(
                 marginalGenerated,
-                marginalRetired);
-            var marginalExpectedCost = GetChargeableAtlasValueGateBytes(
+                marginalRetired,
+                marginalLostRepack);
+            var marginalExpectedCost = GetChargeableAtlasValueGateBytesWithRepack(
                 marginalExpectedGenerated,
-                marginalExpectedRetired);
+                marginalExpectedRetired,
+                marginalExpectedLostRepack);
             var marginalNet =
                 combinedResidency.NetBcnBytes - baseResidency.NetBcnBytes;
             var marginalPackReferenceRetiredSourceTextureCount = Math.Max(
@@ -3049,7 +3106,7 @@ namespace Editors.PackOptimizer.Core
             }
 
             var sourceBcnBytes = GetAtlasValueGateSourceBcnBytes(state);
-            var decision = EvaluateMarginalAtlasValueGateBudget(
+            var decision = EvaluateMarginalAtlasValueGateBudgetWithRepack(
                 scenarioResolved,
                 baseSavings.Raw,
                 combinedSavings.Raw,
@@ -3064,7 +3121,12 @@ namespace Editors.PackOptimizer.Core
                 combinedResidency.ExpectedArmyGeneratedBcnBytes,
                 combinedResidency.ExpectedArmyRetiredSourceBcnBytes,
                 state.AtlasValueGateNetBcnBytesAccepted,
-                sourceBcnBytes);
+                sourceBcnBytes,
+                Math.Max(0L, combinedResidency.LostRepackBytes - baseResidency.LostRepackBytes),
+                Math.Max(
+                    0.0,
+                    combinedResidency.ExpectedArmyLostRepackBytes -
+                    baseResidency.ExpectedArmyLostRepackBytes));
 
             if (decision == AtlasValueGateBudgetDecision.Accept)
                 return true;
@@ -3129,12 +3191,14 @@ namespace Editors.PackOptimizer.Core
             // scenario relevance genuinely could not be resolved. A cumulative growth cap
             // prevents either path from quietly bloating the pack's total reachable BCn.
             var scenarioResolved = IsAtlasValueBatchScenarioResolved(state, batch);
-            var globalCost = GetChargeableAtlasValueGateBytes(
+            var globalCost = GetChargeableAtlasValueGateBytesWithRepack(
                 residency.GeneratedBcnBytes,
-                residency.RetiredSourceBcnBytes);
-            var expectedCost = GetChargeableAtlasValueGateBytes(
+                residency.RetiredSourceBcnBytes,
+                residency.LostRepackBytes);
+            var expectedCost = GetChargeableAtlasValueGateBytesWithRepack(
                 residency.ExpectedArmyGeneratedBcnBytes,
-                residency.ExpectedArmyRetiredSourceBcnBytes);
+                residency.ExpectedArmyRetiredSourceBcnBytes,
+                residency.ExpectedArmyLostRepackBytes);
             var sourceBcnBytes = GetAtlasValueGateSourceBcnBytes(state);
             var budgetDecision = EvaluateAtlasValueGateBudget(
                 scenarioResolved,
@@ -3146,6 +3210,25 @@ namespace Editors.PackOptimizer.Core
                 residency.NetBcnBytes,
                 sourceBcnBytes);
 
+            var flipResidency = residency;
+            var flipRawDraws = rawDrawsEliminated;
+            var flipExpectedDraws = expectedArmyDrawsEliminated;
+            var flipNote = budgetDecision == AtlasValueGateBudgetDecision.Accept
+                ? string.Empty
+                : DescribeAtlasRepackChargeFlip(
+                    state,
+                    flipResidency,
+                    (globalWithoutCharge, expectedWithoutCharge) =>
+                        EvaluateAtlasValueGateBudget(
+                            scenarioResolved,
+                            flipRawDraws,
+                            flipExpectedDraws,
+                            globalWithoutCharge,
+                            expectedWithoutCharge,
+                            state.AtlasValueGateNetBcnBytesAccepted,
+                            flipResidency.NetBcnBytes,
+                            sourceBcnBytes) == AtlasValueGateBudgetDecision.Accept);
+
             switch (budgetDecision)
             {
                 case AtlasValueGateBudgetDecision.ScenarioResolvedZeroBenefit:
@@ -3153,6 +3236,7 @@ namespace Editors.PackOptimizer.Core
                         $"scenario-resolved batch has no modeled draw benefit but adds " +
                         $"{FormatMiB(globalCost)} chargeable BCn; the raw-draw fallback is " +
                         $"reserved for scenario-unresolved assets.";
+                    rejectionReason += flipNote;
                     return false;
 
                 case AtlasValueGateBudgetDecision.FallbackBudgetExceeded:
@@ -3165,6 +3249,7 @@ namespace Editors.PackOptimizer.Core
                         $"{FormatMiB(residency.NetBcnBytes)}; net cost is " +
                         $"{FormatMiB(fallbackBytesPerDraw)} per raw draw eliminated, above the " +
                         $"{FormatMiB(MaxNetBcnBytesPerFallbackDraw, 2)} fallback budget.";
+                    rejectionReason += flipNote;
                     return false;
 
                 case AtlasValueGateBudgetDecision.ScenarioBudgetExceeded:
@@ -3180,6 +3265,7 @@ namespace Editors.PackOptimizer.Core
                         $"{FormatMiB(residency.ExpectedArmyNetBcnBytes)}; net cost is " +
                         $"{FormatMiB(scenarioBytesPerDraw)} per scenario-estimated draw eliminated, above the " +
                         $"{FormatMiB(MaxNetBcnBytesPerExpectedArmyDraw, 2)} budget.";
+                    rejectionReason += flipNote;
                     return false;
 
                 case AtlasValueGateBudgetDecision.GlobalGrowthCapExceeded:
@@ -3192,6 +3278,7 @@ namespace Editors.PackOptimizer.Core
                         $"projected accepted net BCn growth {FormatMiB(projectedNetGrowth)} " +
                         $"would exceed the {MaxReachableBcnGrowthRatio:P0} source-payload cap " +
                         $"({FormatMiB(globalGrowthCap)}).";
+                    rejectionReason += flipNote;
                     return false;
             }
 
@@ -3263,12 +3350,14 @@ namespace Editors.PackOptimizer.Core
                 return false;
             }
 
-            var globalCost = GetChargeableAtlasValueGateBytes(
+            var globalCost = GetChargeableAtlasValueGateBytesWithRepack(
                 residency.GeneratedBcnBytes,
-                residency.RetiredSourceBcnBytes);
-            var expectedCost = GetChargeableAtlasValueGateBytes(
+                residency.RetiredSourceBcnBytes,
+                residency.LostRepackBytes);
+            var expectedCost = GetChargeableAtlasValueGateBytesWithRepack(
                 residency.ExpectedArmyGeneratedBcnBytes,
-                residency.ExpectedArmyRetiredSourceBcnBytes);
+                residency.ExpectedArmyRetiredSourceBcnBytes,
+                residency.ExpectedArmyLostRepackBytes);
             var packLocalRetirementCreditBytes =
                 GetPackLocalOnlyRetirementCreditBytes(
                     residency.PackReferenceRetiredSourceTextureCount,
@@ -3285,11 +3374,32 @@ namespace Editors.PackOptimizer.Core
                 residency.NetBcnBytes,
                 sourceBcnBytes);
 
+            var flipResidency = residency;
+            var flipRawDraws = rawDrawsEliminated;
+            var flipExpectedDraws = expectedArmyDrawsEliminated;
+            var flipNote = budgetDecision == AtlasValueGateBudgetDecision.Accept
+                ? string.Empty
+                : DescribeAtlasRepackChargeFlip(
+                    state,
+                    flipResidency,
+                    (globalWithoutCharge, expectedWithoutCharge) =>
+                        EvaluateTextureOnlyMergeAtlasValueGateBudget(
+                            scenarioResolved,
+                            prospectiveTextureMergeDraws,
+                            flipExpectedDraws,
+                            globalWithoutCharge,
+                            expectedWithoutCharge,
+                            packLocalRetirementCreditBytes,
+                            state.AtlasValueGateNetBcnBytesAccepted,
+                            flipResidency.NetBcnBytes,
+                            sourceBcnBytes) == AtlasValueGateBudgetDecision.Accept);
+
             switch (budgetDecision)
             {
                 case AtlasValueGateBudgetDecision.ScenarioResolvedZeroBenefit:
                     rejectionReason =
                         "texture-only merge has no modeled scenario draw benefit.";
+                    rejectionReason += flipNote;
                     return false;
 
                 case AtlasValueGateBudgetDecision.TextureOnlyMergeBudgetExceeded:
@@ -3314,6 +3424,7 @@ namespace Editors.PackOptimizer.Core
                         $"credit is {FormatMiB(packLocalRetirementCreditBytes, 2)}, effective " +
                         $"scenario credit is {FormatMiB(effectiveScenarioBudgetBytes, 2)}, and " +
                         $"the effective global credit is {FormatMiB(effectiveGlobalBudgetBytes, 2)}.";
+                    rejectionReason += flipNote;
                     return false;
 
                 case AtlasValueGateBudgetDecision.GlobalGrowthCapExceeded:
@@ -3326,6 +3437,7 @@ namespace Editors.PackOptimizer.Core
                         $"projected accepted net BCn growth {FormatMiB(projectedNetGrowth)} " +
                         $"would exceed the {MaxReachableBcnGrowthRatio:P0} source-payload cap " +
                         $"({FormatMiB(globalGrowthCap)}).";
+                    rejectionReason += flipNote;
                     return false;
             }
 
@@ -3381,12 +3493,14 @@ namespace Editors.PackOptimizer.Core
                 return false;
             }
 
-            var globalCost = GetChargeableAtlasValueGateBytes(
+            var globalCost = GetChargeableAtlasValueGateBytesWithRepack(
                 residency.GeneratedBcnBytes,
-                residency.RetiredSourceBcnBytes);
-            var expectedCost = GetChargeableAtlasValueGateBytes(
+                residency.RetiredSourceBcnBytes,
+                residency.LostRepackBytes);
+            var expectedCost = GetChargeableAtlasValueGateBytesWithRepack(
                 residency.ExpectedArmyGeneratedBcnBytes,
-                residency.ExpectedArmyRetiredSourceBcnBytes);
+                residency.ExpectedArmyRetiredSourceBcnBytes,
+                residency.ExpectedArmyLostRepackBytes);
             var globalBudgetTextureEquivalent = Math.Max(
                 residency.PackReferenceRetiredSourceTextureCount,
                 residency.ExpectedArmyRetiredSourceTextureCount);
@@ -3711,12 +3825,14 @@ namespace Editors.PackOptimizer.Core
                 return false;
             }
 
-            var globalCost = GetChargeableAtlasValueGateBytes(
+            var globalCost = GetChargeableAtlasValueGateBytesWithRepack(
                 residency.GeneratedBcnBytes,
-                residency.RetiredSourceBcnBytes);
-            var expectedCost = GetChargeableAtlasValueGateBytes(
+                residency.RetiredSourceBcnBytes,
+                residency.LostRepackBytes);
+            var expectedCost = GetChargeableAtlasValueGateBytesWithRepack(
                 residency.ExpectedArmyGeneratedBcnBytes,
-                residency.ExpectedArmyRetiredSourceBcnBytes);
+                residency.ExpectedArmyRetiredSourceBcnBytes,
+                residency.ExpectedArmyLostRepackBytes);
             var consolidationBudget =
                 consolidatedTextureAssignments *
                 (double)MaxNetBcnBytesPerConsolidatedTextureAssignment;
@@ -3767,10 +3883,21 @@ namespace Editors.PackOptimizer.Core
             return true;
         }
 
+        // The lost shared-repack saving (ChargeAtlasForLostRepack) is a cost on top of the net
+        // generated payload: the rigids the atlas changes leave the repack, whose saving then stays
+        // un-realised. It is added after the clamp so a batch that retires more than it generates
+        // still pays for the repack it destroys.
         private static double GetChargeableAtlasValueGateBytes(
             double generatedBytes,
             double retiredSourceBytes)
-            => Math.Max(0.0, generatedBytes - retiredSourceBytes);
+            => GetChargeableAtlasValueGateBytesWithRepack(generatedBytes, retiredSourceBytes, 0.0);
+
+        private static double GetChargeableAtlasValueGateBytesWithRepack(
+            double generatedBytes,
+            double retiredSourceBytes,
+            double lostRepackBytes)
+            => Math.Max(0.0, generatedBytes - retiredSourceBytes) +
+               Math.Max(0.0, lostRepackBytes);
 
         private static bool TryEstimateIncrementalAtlasResidency(
             BatchState state,
@@ -3859,6 +3986,7 @@ namespace Editors.PackOptimizer.Core
             var scenarioDisplacedSourceTextureCount = 0;
             var sourceTextureResidencyDiagnostics =
                 new List<AtlasValueGateSourceTextureResidencyDiagnostic>();
+            var retiredByProposalPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             IReadOnlyList<(string Path, AtlasValueGateSourceTexture Texture)> affectedSourceTextures;
             if (state.AtlasValueGateSourceTexturesByReference != null)
             {
@@ -3957,6 +4085,8 @@ namespace Editors.PackOptimizer.Core
                     sourceTexture.HasDirectVmdReference,
                     sourceTexture.References.Count,
                     rewrittenReferenceCountAfterProposal);
+                if (currentlyRetired || retiredAfterProposal)
+                    retiredByProposalPaths.Add(sourceTexturePath);
                 if (!currentlyRetired && retiredAfterProposal)
                 {
                     retiredSourceBcnBytes = checked(
@@ -4013,6 +4143,47 @@ namespace Editors.PackOptimizer.Core
                     channelBytes * residentProbability;
             }
 
+            var lostRepack = AtlasRepackLoss.None;
+            var lossIndex = GetAtlasRepackLossIndex(state);
+            if (lossIndex != null)
+            {
+                var changedRigids = candidates
+                    .Select(candidate => Normalize(candidate.Key.GeometryPath))
+                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                var probabilityByTexture = sourceTextureResidencyDiagnostics
+                    .GroupBy(diagnostic => diagnostic.TexturePath, StringComparer.OrdinalIgnoreCase)
+                    .ToDictionary(
+                        group => group.Key,
+                        group => group.Max(diagnostic => diagnostic.CurrentResidentProbability),
+                        StringComparer.OrdinalIgnoreCase);
+                var batchProbability = GetExpectedArmyResidentProbability(
+                    state,
+                    candidates
+                        .SelectMany(candidate => candidate.Usages)
+                        .Select(usage => Normalize(usage.AssetPath))
+                        .Where(path => path.Length != 0)
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                        .ToArray(),
+                    GetBatchRoots(candidates, rootsByMesh));
+                lostRepack = CalculateAtlasRepackLoss(
+                    lossIndex,
+                    changedRigids,
+                    texture => retiredByProposalPaths.Contains(texture) ||
+                               state.AtlasRepackChargedTextures.Contains(texture) ||
+                               (sourceIndex.TryGetValue(texture, out var source) &&
+                                IsAtlasValueGateSourceTextureRetired(
+                                    source.IsOwnedBySourcePack,
+                                    source.HasDirectVmdReference,
+                                    source.References.Count,
+                                    GetAtlasValueGateRewrittenReferenceCount(
+                                        state,
+                                        texture,
+                                        source))),
+                    texture => probabilityByTexture.TryGetValue(texture, out var probability)
+                        ? Math.Max(probability, batchProbability)
+                        : batchProbability);
+            }
+
             estimate = new AtlasValueGateResidencyEstimate(
                 generatedBcnBytes,
                 retiredSourceBcnBytes,
@@ -4025,7 +4196,11 @@ namespace Editors.PackOptimizer.Core
                 expectedArmyRetiredSourceBcnBytes,
                 expectedArmyGeneratedBcnBytes - expectedArmyRetiredSourceBcnBytes,
                 proposedRewrites,
-                sourceTextureResidencyDiagnostics);
+                sourceTextureResidencyDiagnostics,
+                lostRepack.Bytes,
+                lostRepack.ExpectedBytes,
+                lostRepack.Textures,
+                lostRepack.RigidCount);
             return true;
         }
 

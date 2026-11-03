@@ -199,6 +199,13 @@ namespace Editors.PackOptimizer.Core
             var crossRigidOnly = options.CrossRigidOnly;
             var crossRigidMerges = options.CrossRigidMerges;
             var buildAtlases = options.BuildAtlases;
+            // Report-only: the pipeline then runs exactly as with atlases off (the repack keeps
+            // its full saving) and a dry-run atlas plan on the post-repack state is reported.
+            var atlasEstimateAfterRepack = buildAtlases &&
+                !crossRigidOnly &&
+                options.AtlasStageOrder == PackOptimizerAtlasStageOrder.AfterRepackEstimate;
+            if (atlasEstimateAfterRepack)
+                buildAtlases = false;
             var downscaleTextures = options.DownscaleTextures;
             var sharedTextureRepack = options.SharedTextureRepack;
             var compactTextures = options.CompactTextures;
@@ -242,6 +249,10 @@ namespace Editors.PackOptimizer.Core
                 state.CrossRigidMergesEnabled =
                     crossRigidMerges || crossRigidOnly;
                 state.BuildAtlases = buildAtlases;
+                state.AtlasAfterRepackEstimateRequested = atlasEstimateAfterRepack;
+                state.ChargeAtlasForLostRepack = options.ChargeAtlasForLostRepack &&
+                    buildAtlases &&
+                    !crossRigidOnly;
                 // Cross-rigid-only mode never touches textures, whatever the caller asks.
                 state.DownscaleTextures = downscaleTextures && !crossRigidOnly;
                 state.CompactTextures = compactTextures && !crossRigidOnly;
@@ -733,6 +744,20 @@ namespace Editors.PackOptimizer.Core
                     // cross-rigid rigids are skipped, and the rigids the cross-rigid writer
                     // generated block the sets whose textures they still use.
                     RunSharedTextureRepack(state, cancellationToken, progress);
+                }
+
+                if (atlasEstimateAfterRepack && state.ReportDiagnostics)
+                {
+                    phaseStopwatch.Restart();
+                    RunAtlasAfterRepackEstimate(
+                        state,
+                        atlasVmdRoots,
+                        shareAtlasesAcrossVmds,
+                        originalReachable,
+                        cancellationToken,
+                        progress);
+                    state.PhaseDurations["Atlas after repack (estimate)"] =
+                        phaseStopwatch.Elapsed;
                 }
 
                 if (mergeCompatibleMeshes && !crossRigidOnly)

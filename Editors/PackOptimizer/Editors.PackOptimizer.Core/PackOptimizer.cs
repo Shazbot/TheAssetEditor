@@ -22,6 +22,17 @@ namespace Editors.PackOptimizer.Core
         Pack = 1,
     }
 
+    /// <summary>Where atlasing sits relative to the shared texture repack.</summary>
+    public enum PackOptimizerAtlasStageOrder
+    {
+        /// <summary>Atlasing runs before the shared repack (default, the shipped order).</summary>
+        BeforeRepack = 0,
+        /// <summary>Report-only estimate: the pipeline runs as with atlases off (repack keeps its full
+        /// saving), then a dry-run atlas plan on the post-repack state is reported. No atlas is built
+        /// and the output is the atlases-off output.</summary>
+        AfterRepackEstimate = 1,
+    }
+
     /// <summary>Optional meshoptimizer simplification flags of one editor-LOD level.</summary>
     [Flags]
     public enum EditorLodSimplifyFlags
@@ -225,6 +236,14 @@ namespace Editors.PackOptimizer.Core
         /// of the texture (<see cref="PackOptimizerSiblingScope.Pack"/>).
         /// </summary>
         public PackOptimizerSiblingScope SiblingScope { get; init; } = PackOptimizerSiblingScope.Model;
+        public PackOptimizerAtlasStageOrder AtlasStageOrder { get; init; } = PackOptimizerAtlasStageOrder.BeforeRepack;
+        /// <summary>
+        /// Adds the shared-repack saving the rigids of an atlas batch would lose (atlasing runs before the
+        /// repack, which skips every atlas-changed rigid) to the batch's cost in the atlas value gate.
+        /// Only meaningful with <see cref="BuildAtlases"/> and <see cref="SharedTextureRepack"/>; atlases-off
+        /// output is unaffected.
+        /// </summary>
+        public bool ChargeAtlasForLostRepack { get; init; } = true;
         public bool CrossRigidOnly { get; init; }
         public bool CrossRigidMerges { get; init; }
         public bool BuildAtlases { get; init; } = true;
@@ -296,7 +315,7 @@ namespace Editors.PackOptimizer.Core
         /// (OutputVersionGoldenTests): it pins a hash of the output of the optimizer's deterministic output
         /// stages next to this number, so changing the output without bumping the version fails the test.
         /// </summary>
-        public const int OutputVersion = 51;
+        public const int OutputVersion = 52;
 
         /// <summary>
         /// Version of the consumer scan and probe results (what makes another mod relevant) and of the format

@@ -20948,6 +20948,8 @@ oatlas_{index}.wsmodel",
             // 50: a shared-repack page's trimmed canvas is also searched on other power-of-two shapes of up to twice the area; the pinned stages do not include shared-repack output, so the hash is unchanged.
             [50] = "16AFD48B29182B062A5395A8C9533AB89D5C5CD76D4E463392A3B16202ADEC9B",
             [51] = "16AFD48B29182B062A5395A8C9533AB89D5C5CD76D4E463392A3B16202ADEC9B",
+            // 52: atlases-on only: the atlas value gate charges the lost shared-repack saving (ChargeAtlasForLostRepack, default on); the pinned stages run without atlases, so the hash is unchanged.
+            [52] = "16AFD48B29182B062A5395A8C9533AB89D5C5CD76D4E463392A3B16202ADEC9B",
         };
 
         private static string ComputeOutputGoldenHash()

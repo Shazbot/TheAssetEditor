@@ -1366,3 +1366,18 @@ Not covered: the Albion duplicate group (`ksl_elemental_beast_01_*`, 2.49 MB in 
 Validation: WHMM `pack validate --baseline <old> --with-vanilla` for both packs: valid, 0 diagnostics, not regressed, 0 added (TEB 8,933 unchanged; Albion 7,022 unchanged). Pixel check of the merged TEB set: max error 0 at the top level. Merged page exported to `repack-merge-groups-20261102\teb-merged-70b0f71f_base_colour.png`.
 
 Report-only follow-up: the shared-repack section now counts duplicate layout groups of one set that stayed separate (same source texture in every non-copied slot) with their bytes and a reason breakdown (different slot set, merge larger, merge failed/unplannable, foreign variant page too large, other key difference), plus one detail line per case; on Albion it finds exactly the `ksl_elemental_beast_01` group (2,486,736 bytes, different slot set, extra `t_xml_dissolve_map`) and the output is unchanged.
+
+## 2026-11-03 Atlas after repack, Phase 0 estimate
+
+Report-only (`--atlases true --atlas-order after-repack-estimate`): the run is the atlases-off run, then the atlas candidate discovery, planning and dry-run value gate run on the post-repack state (overlay of live WSModels/rigids/VMDs, repack pages and materials, cross-rigid generated WSModels). Output is identical to atlases-off.
+- Repack saving is regained: TEB 379.4 MB (current order 339.5), Albion 290.5 MB (current order 137.0).
+- Atlas yield falls: TEB 14.2 scenario draws at +4.5 MiB resident net (current 29.4 at +9.3); Albion 20.9 at +4.2 (current 47.9 at +4.9).
+- Go/no-go: repack criterion met, draw criterion not met. Details: K:\projects\assedfork-bench\atlas-after-repack-20261103\results.md.
+
+## 2026-11-03 Atlas lost-repack charge
+
+(`ChargeAtlasForLostRepack`, default on with atlases, bench `--atlas-repack-charge`): the atlas value gate adds the shared-repack saving a batch destroys (the repack skips every atlas-changed rigid) to the batch's global and scenario cost. Predictor: the early per-unit repack analysis' signature sets (set saving split over its textures by mip-chain bytes; a texture is lost when any mod-owned user is atlas-changed); retired textures and textures already charged to an accepted batch are not charged; a dropped batch gives its charge back. An earlier per-texture crop predictor was 3x too low and was replaced. `--atlas-repack-charge false` reproduces the old atlas output byte-identically; atlases-off output is byte-identical to the previous builds.
+- Albion: repack saving 137.0 -> 275.3 MB (off 290.5) for scenario draws 47.9 -> 41.3, generated BCn 280.7 -> 88.7 MiB, parts 388 -> 104. TEB: repack 339.5 -> 373.6 MB (off 379.4), scenario draws 29.4 -> 24.0, generated 190.8 -> 141.5 MiB, parts 280 -> 196. Resident net +7.8 / +5.5 MiB.
+- Predicted vs observed loss: TEB 10.5 MiB vs 5.8 MB, Albion 18.3 MiB vs 15.2 MB (the prediction is the repack's pre-closure estimate, an upper bound).
+
+Far-LOD atlases (an atlas pass limited to LOD >= 2 at reduced resolution, leaving near LODs on their old materials) were built and measured on 2026-11-03: TEB +3.65 scenario draws / 28 LOD2/3 parts for +277 s pass time, Albion nothing accepted. Removed by user decision 2026-11-03; vanilla `tmb_warsphinx_01.wsmodel` proves per-LOD materials are possible. OutputVersion 51 -> 52 comes from the charge. Details: K:\projects\assedfork-bench\atlas-charge-farlod-20261103\results.md.

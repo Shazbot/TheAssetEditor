@@ -17,7 +17,7 @@ using Shared.Core.Settings;
 // Headless runner for PackOptimizer.Run, for measuring the batch tool's runtime
 // and checking that an optimisation leaves its output unchanged (fingerprint.txt).
 //
-//   PackOptimizerBench [--source <pack>] [--game-dir <data folder>] [--out <folder>] [--tag <name>] [--atlases true] [--editor-lods false] [--report-diagnostics false] [--prune-dead-files true] [--switch-opaque-alpha true] [--editor-lod-levels 0.02:locked,0.04:locked:cap2,0.08:free:attr0.5:bone0.5:cap2] [--army-scope culture|subculture] [--sibling-scope model|pack]
+//   PackOptimizerBench [--source <pack>] [--game-dir <data folder>] [--out <folder>] [--tag <name>] [--atlases true] [--editor-lods false] [--report-diagnostics false] [--prune-dead-files true] [--switch-opaque-alpha true] [--editor-lod-levels 0.02:locked,0.04:locked:cap2,0.08:free:attr0.5:bone0.5:cap2] [--army-scope culture|subculture] [--sibling-scope model|pack] [--atlas-order before-repack|after-repack-estimate] [--atlas-repack-charge true|false]
 //                      [--cross-rigid-merges false] [--xr-physical-mib-per-draw N] [--xr-resident-mib-per-draw N] [--xr-growth-cap-mib N] [--xr-min-single-vmd-draws N] [--xr-max-drawcall-increase N|inf] [--xr-drawcall-price X|inf] [--xr-drawcall-frontier true] [--lod-weights w0,w1,w2,w3] [--xr-joint-cap N]
 //                      [--repack-min-set-kib N] [--repack-min-group-kib N]
 //                      [--consumer <pack>]... [--consumer-list <file>] [--source-index <n>]
@@ -169,6 +169,17 @@ internal static class Program
             return 2;
         }
 
+        var atlasStageOrder = PackOptimizerAtlasStageOrder.BeforeRepack;
+        if (options.TryGetValue("atlas-order", out var atlasOrderText))
+        {
+            var normalizedOrder = atlasOrderText.Replace("-", string.Empty, StringComparison.Ordinal);
+            if (!Enum.TryParse(normalizedOrder, ignoreCase: true, out atlasStageOrder))
+            {
+                Console.Error.WriteLine($"Unknown --atlas-order '{atlasOrderText}' (before-repack|after-repack-estimate).");
+                return 2;
+            }
+        }
+
         // Bench-only cross-rigid budget overrides (defaults = production values).
         var xrDefaults = CrossRigidBudgetSettings.Default;
         double XrDouble(string key, double fallback) => options.TryGetValue(key, out var text)
@@ -263,6 +274,8 @@ internal static class Program
                 CompressRigidModels = options.GetValueOrDefault("compress-rigid-models", "false").Equals("true", StringComparison.OrdinalIgnoreCase),
                 CrossRigidMerges = !options.GetValueOrDefault("cross-rigid-merges", "true").Equals("false", StringComparison.OrdinalIgnoreCase),
                 BuildAtlases = buildAtlases,
+                AtlasStageOrder = atlasStageOrder,
+                ChargeAtlasForLostRepack = !options.GetValueOrDefault("atlas-repack-charge", "true").Equals("false", StringComparison.OrdinalIgnoreCase),
                 DownscaleTextures = true,
                 SharedTextureRepack = true,
                 CompactTextures = true,

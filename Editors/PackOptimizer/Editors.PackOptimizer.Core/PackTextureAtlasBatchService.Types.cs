@@ -1,4 +1,4 @@
-using System.Diagnostics;
+﻿using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Security.Cryptography;
@@ -1086,6 +1086,10 @@ namespace Editors.PackOptimizer.Core
             public bool CrossRigidOnly { get; set; }
             public bool CrossRigidMergesEnabled { get; set; }
             public bool BuildAtlases { get; set; } = true;
+            // Report-only AfterRepackEstimate order: BuildAtlases stays false (the pipeline is the
+            // atlases-off pipeline); the estimate text is filled after the repack.
+            public bool AtlasAfterRepackEstimateRequested { get; set; }
+            public string? AtlasAfterRepackEstimateReport { get; set; }
             public LodAuditResult? LodAudit { get; set; }
             public AssetChecksResult? AssetChecks { get; set; }
             public BoneWeightAuditResult? BoneWeightAudit { get; set; }
@@ -1225,6 +1229,16 @@ namespace Editors.PackOptimizer.Core
             public long AtlasValueGateRetiredBcnBytesAccepted { get; set; }
             public long AtlasValueGateRetiredBcnBytesRejected { get; set; }
             public long AtlasValueGateNetBcnBytesAccepted { get; set; }
+            // ChargeAtlasForLostRepack bookkeeping (see AtlasRepackCharge.cs).
+            public bool ChargeAtlasForLostRepack { get; set; }
+            public AtlasRepackLossIndex? AtlasRepackLossIndex { get; set; }
+            public HashSet<string> AtlasRepackChargedTextures { get; } = new(StringComparer.OrdinalIgnoreCase);
+            public long AtlasRepackChargedBytesAccepted { get; set; }
+            public double AtlasRepackChargedExpectedBytesAccepted { get; set; }
+            public int AtlasRepackChargeBatchesCharged { get; set; }
+            public int AtlasRepackChargeDecisionFlips { get; set; }
+            public int AtlasRepackChargeGroupsRejected { get; set; }
+            public List<string> AtlasRepackChargeLines { get; } = [];
             public long AtlasValueGateNetBcnBytesRejected { get; set; }
             public double AtlasValueGateExpectedArmyGeneratedBcnBytesAccepted { get; set; }
             public double AtlasValueGateExpectedArmyGeneratedBcnBytesRejected { get; set; }
@@ -1792,7 +1806,8 @@ namespace Editors.PackOptimizer.Core
             int RetiredSourceTextureCount,
             int ScenarioDisplacedSourceTextureCount,
             double ExpectedRetiredSourceTextureCount,
-            int ConsolidatedTextureAssignments);
+            int ConsolidatedTextureAssignments,
+            AtlasRepackChargeUndo? RepackCharge = null);
 
         private sealed record TextureConsolidationCohortAcceptance(
             List<AtlasCandidate> Candidates,
@@ -1819,7 +1834,14 @@ namespace Editors.PackOptimizer.Core
             double ExpectedArmyNetBcnBytes,
             HashSet<AtlasValueGateSourceReference> RewrittenReferences,
             IReadOnlyList<AtlasValueGateSourceTextureResidencyDiagnostic>
-                SourceTextureResidencyDiagnostics)
+                SourceTextureResidencyDiagnostics,
+            // ChargeAtlasForLostRepack: the shared-repack saving (resident BCn bytes of the
+            // repackable textures' crops) that the rigids this batch changes can no longer realise,
+            // and its scenario-weighted share. Both are zero when the charge is off.
+            long LostRepackBytes = 0,
+            double ExpectedArmyLostRepackBytes = 0,
+            IReadOnlyList<string>? LostRepackTextures = null,
+            int LostRepackRigidCount = 0)
         {
             public static AtlasValueGateResidencyEstimate Empty { get; } = new(
                 0,

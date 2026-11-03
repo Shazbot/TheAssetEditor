@@ -1378,6 +1378,7 @@ namespace Editors.PackOptimizer.Core
                 sb.AppendLine(
                     $"Atlas value-gate scenario-estimated draw eliminations accepted: " +
                     $"{state.AtlasValueGateExpectedDrawsAccepted:N3}");
+                AppendAtlasRepackChargeReport(sb, state);
                 sb.AppendLine();
                 sb.AppendLine("Accepted atlas value-gate batch economics (worst-to-best)");
                 sb.AppendLine("---------------------------------------------------------");
@@ -2620,6 +2621,8 @@ namespace Editors.PackOptimizer.Core
                 AppendVanillaTextureCoverageSection(sb, state);
                 AppendUnitTextureRepackSection(sb, state);
                 AppendSharedTextureRepackSection(sb, state);
+                if (state.AtlasAfterRepackEstimateReport != null)
+                    sb.Append(state.AtlasAfterRepackEstimateReport);
                 AppendTextureCompactionSection(sb, state);
                 AppendOpaqueAlphaSection(sb, state);
             }
