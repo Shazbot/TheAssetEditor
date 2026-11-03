@@ -19432,7 +19432,7 @@ oatlas_{index}.wsmodel",
         }
 
         // The same L, 62 cells long: the merged chart needs the whole 2048 texture (the group saves nothing),
-        // the island pieces a 2048x1024 page. The group is built only with them, so the pack-size gate decides.
+        // the island pieces a 2048x1024 page. The group is built only with them.
         private static (double U0, double V0, double U1, double V1)[] SrLongLShapedIslands()
         {
             (double, double, double, double) Cells(int x0, int y0, int x1, int y1)
@@ -19440,47 +19440,25 @@ oatlas_{index}.wsmodel",
             return [Cells(5, 5, 5, 66), Cells(6, 67, 67, 67)];
         }
 
-        [Test]
-        public void SharedRepack_IslandPieces_GroupEnabledOnlyByThem_VanillaOriginals_StaysUnbuilt()
+        [TestCase(false)]
+        [TestCase(true)]
+        public void SharedRepack_IslandPieces_GroupEnabledOnlyByThem_IsBuilt(bool owned)
         {
             using var powerOfTwo = PowerOfTwoCanvases();
             WithReducedPaddingDisabled(() =>
             {
                 // Without islands the group does not pay.
-                var (plainWorld, _) = BuildTightSrWorld(SrLongLShapedIslands(), owned: false);
+                var (plainWorld, _) = BuildTightSrWorld(SrLongLShapedIslands(), owned: owned);
                 object plainResult = null!;
                 WithIslandPiecesDisabled(() => plainResult = plainWorld.Run());
                 Assert.That(Get<int>(plainResult, "Built"), Is.Zero, SrSkips(plainResult));
 
-                // With them it would pay, but the vanilla original stays in the game: the pack would grow.
-                var (world, _) = BuildTightSrWorld(SrLongLShapedIslands(), owned: false);
-                var result = world.Run();
-                Assert.That(Get<int>(result, "Built"), Is.Zero, SrSkips(result));
-                Assert.That(world.Fixture.Output.Keys.Any(path => path.Contains("repack", StringComparison.OrdinalIgnoreCase)), Is.False);
-                var report = BuildSharedRepackSection(Enabled(world));
-                Assert.That(report, Does.Contain("Island pieces rejected by the pack-size gate"));
-                Assert.That(report, Does.Contain("1 group(s) (+"));
-            });
-        }
-
-        [Test]
-        public void SharedRepack_IslandPieces_GroupEnabledOnlyByThem_PackOwnedOriginals_IsBuilt()
-        {
-            using var powerOfTwo = PowerOfTwoCanvases();
-            WithReducedPaddingDisabled(() =>
-            {
-                var (plainWorld, _) = BuildTightSrWorld(SrLongLShapedIslands(), owned: true);
-                object plainResult = null!;
-                WithIslandPiecesDisabled(() => plainResult = plainWorld.Run());
-                Assert.That(Get<int>(plainResult, "Built"), Is.Zero, SrSkips(plainResult));
-
-                var (world, factory) = BuildTightSrWorld(SrLongLShapedIslands(), owned: true);
+                // With them it passes the normal group minimum and set threshold, whoever owns the original.
+                var (world, factory) = BuildTightSrWorld(SrLongLShapedIslands(), owned: owned);
                 var result = world.Run();
                 Assert.That(Get<int>(result, "Built"), Is.EqualTo(1), SrSkips(result));
                 Assert.That(Get<int>(SrBuilt(result).Single(), "Charts"), Is.EqualTo(2));
-                var report = BuildSharedRepackSection(Enabled(world));
-                Assert.That(report, Does.Contain("[island pieces ("));
-                Assert.That(report, Does.Not.Contain("island pieces rejected"));
+                Assert.That(BuildSharedRepackSection(Enabled(world)), Does.Contain("[island pieces ("));
                 AssertSrPixels(world, SrRigid, SrWs, factory, SrBigSeeds);
             });
         }

@@ -614,8 +614,6 @@ namespace Editors.PackOptimizer.Core
             // null when the tuple has none. The merged layout (MergedCharts...) is the base they switch from.
             public SharedRepackIslandAlt?[] IslandAlts { get; } = new SharedRepackIslandAlt?[2];
 
-            // The pack-size gate refused island layouts for this tuple's group.
-            public bool IslandBlocked { get; set; }
             // The island alternatives were built (lazily, for the groups that get to try them).
             public bool IslandBuilt { get; set; }
             // Which layout is active.
@@ -856,11 +854,6 @@ namespace Editors.PackOptimizer.Core
             public string IslandRule { get; set; } = string.Empty;
             public int IslandPieces { get; set; }
             public int IslandBaselineCharts { get; set; }
-            // Page bytes of the best layout without islands (under the chosen padding), and whether the group
-            // only reaches the group minimum with the islands.
-            public long IslandBaselineBytes { get; set; }
-            public bool IslandLifted { get; set; }
-            public string? IslandRejectedNote { get; set; }
             public long IslandSavedBytes { get; set; }
             public int TightPieces { get; set; }
             public int TightMergedCharts { get; set; }
@@ -1244,10 +1237,6 @@ namespace Editors.PackOptimizer.Core
             public int DroppedByClosure { get; set; }
             public int NotBuildable { get; set; }
             public int FailedActualBytes { get; set; }
-            // Island layouts the pack-size gate refused (key = set|group, value = bytes the pack would have
-            // grown by); the group or set keeps its other layout, or stays untouched.
-            public Dictionary<string, long> IslandRejectedGroups { get; } = new(StringComparer.Ordinal);
-            public Dictionary<string, long> IslandRejectedSets { get; } = new(StringComparer.Ordinal);
             public int FailedPixelCheck { get; set; }
             public int PaddingPixelRetryAttempts { get; set; }
             // Tuples excluded because a planned size broke the sizing invariant (should stay 0).
@@ -6955,40 +6944,6 @@ namespace Editors.PackOptimizer.Core
                     var pages = PackSharedRepackGroup(
                         nameRigid, identity, groupTuples, maximumSide, plan.Pages.Count, result.MinimumGroupSavingBytes,
                         out var split, out var excludeTuple, out var excludeReason);
-                    // Pack-size gate: a group that only reaches the group minimum with its island layout must not
-                    // grow the pack: its pages against the pack-owned originals it removes (vanilla and other
-                    // packs' originals stay). Otherwise it is packed again without islands.
-                    string? islandRejected = null;
-                    if (excludeTuple == null && split.IslandUsed && !split.IslandLifted)
-                    {
-                        var gateTextures = groupTuples.SelectMany(tuple => tuple.AllMemberTextures)
-                            .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-                        var gateBefore = gateTextures.Sum(texture => entryOf[texture].Layout!.ChainBytes);
-                        var gateAfter = pages.Sum(page => page.BytesAfter);
-                        if (gateBefore - gateAfter >= result.MinimumGroupSavingBytes &&
-                            gateBefore - split.IslandBaselineBytes < result.MinimumGroupSavingBytes)
-                        {
-                            var ownedBytes = gateTextures.Where(texture => entryOf[texture].IsOwned)
-                                .Sum(texture => entryOf[texture].Layout!.ChainBytes);
-                            var growth = gateAfter - ownedBytes;
-                            if (growth > 0)
-                            {
-                                foreach (var tuple in groupTuples)
-                                    tuple.IslandBlocked = true;
-                                result.IslandRejectedGroups[label + "|" + group.Key] = growth;
-                                islandRejected = $"[island pieces rejected: the group is built only with them and the pack would " +
-                                                 $"grow by {growth:N0} bytes (pages {gateAfter:N0}, pack-owned originals removed {ownedBytes:N0})]";
-                                pages = PackSharedRepackGroup(
-                                    nameRigid, identity, groupTuples, maximumSide, plan.Pages.Count, result.MinimumGroupSavingBytes,
-                                    out split, out excludeTuple, out excludeReason);
-                            }
-                            else
-                            {
-                                split.IslandLifted = true;
-                            }
-                        }
-                    }
-
                     if (excludeTuple == null && merge.MergeLayouts && !SharedRepackForeignVariantPagesFit(pages, entryOf))
                     {
                         // The merged page holds the crops of every chart of the merged tuples, so a foreign
@@ -7082,8 +7037,6 @@ namespace Editors.PackOptimizer.Core
                                        $"{split.IslandBaselineCharts:N0}, pages {FormatSignedBytes(-split.IslandSavedBytes)} bytes]";
                     }
 
-                    if (islandRejected != null)
-                        info.Status += " " + islandRejected;
                     foreach (var basisNote in split.CanvasBasisNotes)
                         info.Status += $" [canvas basis {basisNote}]";
                     var rotatedCharts = CountSharedRepackRotatedCharts(pages);
@@ -7134,8 +7087,7 @@ namespace Editors.PackOptimizer.Core
                                       $"({before:N0} -> {after:N0} bytes) [{info.Sizes}]{splitNote}"
                                 : $"its layout group saves {FormatSignedBytes(before - after)} bytes " +
                                   $"({before:N0} -> {after:N0}, chart coverage {chartCoverage:P0}), below the " +
-                                  $"{result.MinimumGroupSavingBytes:N0}-byte group minimum [{info.Sizes}]{splitNote}" +
-                                  (islandRejected == null ? string.Empty : " " + islandRejected);
+                                  $"{result.MinimumGroupSavingBytes:N0}-byte group minimum [{info.Sizes}]{splitNote}";
                         }
 
                         gated = true;
@@ -7242,45 +7194,6 @@ namespace Editors.PackOptimizer.Core
                           "threshold";
                 failureBucket = "bytes";
                 return null;
-            }
-
-            // Pack-size gate for a set that only passes the set minimum with island layouts: without them it
-            // would not be built, so it must not grow the pack: new pages and rigid clones against the
-            // pack-owned originals it replaces (vanilla and other packs' originals stay).
-            var islandSplits = plan.Groups
-                .Where(info => plan.Splits.ContainsKey(info.GroupKey))
-                .Select(info => (Info: info, Split: plan.Splits[info.GroupKey]))
-                .ToList();
-            // A set with a group that islands lifted over the group minimum (that group may also have pulled
-            // in neighbours that only build next to it) is judged as a whole.
-            if (islandSplits.Any(item => item.Split.IslandLifted))
-            {
-                {
-                    var ownedReplaced = plan.Replaced.Where(pair => plan.ReplacedOwned[pair.Key]).Sum(pair => pair.Value);
-                    long cloneBytes = 0;
-                    foreach (var rigid in merge.Rigids.Where(item => item.ClonePath is { Length: > 0 } && item.Rigid != null))
-                    {
-                        try
-                        {
-                            cloneBytes += ModelFactory.Create().Save(rigid.Rigid!, validateByReloading: false, logProgress: false).Length;
-                        }
-                        catch (Exception ex) when (ex is not OperationCanceledException)
-                        {
-                            cloneBytes += 1L << 20;
-                        }
-                    }
-
-                    var growth = newBytes + cloneBytes - ownedReplaced;
-                    if (growth > 0)
-                    {
-                        result.IslandRejectedSets[label + "|" + string.Join(",", plan.Groups.Select(info => info.GroupKey).Take(3))] = growth;
-                        failure = $"island pieces rejected: the set reaches the {result.MinimumSavingBytes:N0}-byte " +
-                                  $"threshold only with them and the pack would grow by {growth:N0} bytes (new pages " +
-                                  $"{newBytes:N0} + rigid clones {cloneBytes:N0} - pack-owned originals removed {ownedReplaced:N0})";
-                        failureBucket = "bytes";
-                        return null;
-                    }
-                }
             }
 
             // Materials and WSModel repoints per page.
@@ -7771,7 +7684,6 @@ namespace Editors.PackOptimizer.Core
             bestSplit.IslandRule = islandRule;
             bestSplit.IslandPieces = islandPieces;
             bestSplit.IslandBaselineCharts = baseCharts;
-            bestSplit.IslandBaselineBytes = baseBytes;
             bestSplit.IslandSavedBytes = baseBytes - bestBytes;
             return new(bestPages, bestSplit, null, null);
         }
@@ -7783,7 +7695,7 @@ namespace Editors.PackOptimizer.Core
 
         private static bool ShouldTrySharedRepackIslands(List<SharedRepackTuple> groupTuples, List<SharedRepackPage> pages)
         {
-            if (SharedRepackIslandPiecesDisabled || groupTuples.Any(tuple => tuple.IslandBlocked))
+            if (SharedRepackIslandPiecesDisabled)
                 return false;
 
             // Cheap screen first: the distinct touched cells (which every layout must hold) already fill the
@@ -12590,14 +12502,6 @@ namespace Editors.PackOptimizer.Core
                     $"{usedGated.Count:N0} left-untouched group(s) ({usedGated.Sum(split => split.IslandPieces):N0} piece(s) instead of " +
                     $"{usedGated.Sum(split => split.IslandBaselineCharts):N0}, pages {FormatSignedBytes(-usedGated.Sum(split => split.IslandSavedBytes))} bytes); " +
                     $"{islandAll.Count(split => !split.IslandUsed):N0} group(s) kept their layout (island pieces not smaller)");
-            }
-
-            if (result.IslandRejectedGroups.Count != 0 || result.IslandRejectedSets.Count != 0)
-            {
-                sb.AppendLine(
-                    $"  Island pieces rejected by the pack-size gate (built only with them, and the pack would grow: pages against " +
-                    $"the pack-owned originals removed): {result.IslandRejectedGroups.Count:N0} group(s) (+{result.IslandRejectedGroups.Values.Sum():N0} bytes) " +
-                    $"and {result.IslandRejectedSets.Count:N0} set(s) (+{result.IslandRejectedSets.Values.Sum():N0} bytes)");
             }
 
             // Charts packed turned 90 degrees (SharedRepackRotation).
