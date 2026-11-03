@@ -272,10 +272,11 @@ namespace Editors.PackOptimizer.Core
         /// </summary>
         public bool ChargeAtlasForLostRepack { get; init; } = true;
         /// <summary>Multiplies the predicted lost repack bytes (global and scenario share) the gate charges. 1.0 charges the
-        /// early repack estimate, which is an upper bound of what the repack realises. The default 0.9 is the
-        /// calibration against the paired atlases-off runs (realised loss / predicted loss: TEB 0.91 and Albion 0.81 at scale 1.0,
-        /// 1.01 and 0.90 at 0.9).</summary>
-        public double AtlasRepackChargeScale { get; init; } = 0.9;
+        /// early repack estimate, which is an upper bound of what the repack realises. Calibration against the paired atlases-off runs
+        /// (realised loss / predicted loss): TEB 0.91 and Albion 0.81 at scale 1.0. The default 0.75 is a user choice that favours
+        /// merged parts over repack memory: Albion accepts 190 parts instead of 162 for 5.3 MB less repack saving (realised/predicted
+        /// 1.02); TEB is unchanged from 0.5 to 1.0.</summary>
+        public double AtlasRepackChargeScale { get; init; } = 0.75;
         public PackOptimizerAtlasLayout AtlasLayout { get; init; } = PackOptimizerAtlasLayout.Charts;
         public bool CrossRigidOnly { get; init; }
         public bool CrossRigidMerges { get; init; }
@@ -348,7 +349,7 @@ namespace Editors.PackOptimizer.Core
         /// (OutputVersionGoldenTests): it pins a hash of the output of the optimizer's deterministic output
         /// stages next to this number, so changing the output without bumping the version fails the test.
         /// </summary>
-        public const int OutputVersion = 54;
+        public const int OutputVersion = 55;
 
         /// <summary>
         /// Version of the consumer scan and probe results (what makes another mod relevant) and of the format
