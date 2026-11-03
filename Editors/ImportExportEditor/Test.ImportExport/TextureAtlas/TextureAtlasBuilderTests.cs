@@ -1170,6 +1170,76 @@ namespace Test.ImportExport.TextureAtlas
                 Is.False);
         }
 
+        [Test]
+        public void CalculateOutputDimensions_ExactCanvasKeepsTheChartCanvasSize()
+        {
+            var placements = new[]
+            {
+                new TextureAtlasPlacement(0, 1024, 1024, 0, 0, 64, 64, 0, 0, 0),
+            };
+            var exact = new TextureAtlasPlan(520, 264, placements, ExactCanvas: true);
+
+            var full = TextureAtlasBuilder.CalculateOutputDimensions(
+                exact, new Dictionary<int, (int Width, int Height)> { [0] = (1024, 1024) }, 4096);
+            var half = TextureAtlasBuilder.CalculateOutputDimensions(
+                exact, new Dictionary<int, (int Width, int Height)> { [0] = (512, 512) }, 4096);
+
+            Assert.That(full, Is.EqualTo((520, 264)));
+            Assert.That(half, Is.EqualTo((260, 132)));
+            Assert.Throws<InvalidOperationException>(() => TextureAtlasBuilder.CalculateOutputDimensions(
+                new TextureAtlasPlan(522, 264, placements, ExactCanvas: true),
+                new Dictionary<int, (int Width, int Height)> { [0] = (1024, 1024) },
+                4096));
+        }
+
+        [Test]
+        public void BuildMipPixels_ChartPiecesCopyTheirOwnSourceTexels()
+        {
+            const int size = 64;
+            using var bitmap = new Bitmap(size, size, PixelFormat.Format32bppArgb);
+            for (var y = 0; y < size; y++)
+                for (var x = 0; x < size; x++)
+                    bitmap.SetPixel(x, y, Color.FromArgb(255, x * 4, y * 4, 100));
+
+            using var pngStream = new MemoryStream();
+            bitmap.Save(pngStream, DrawingImageFormat.Png);
+            var sourceBytes = PngToDdsImporter.ImportRaw(
+                pngStream.ToArray(), TextureType.Mask, GameTypeEnum.Warhammer3, "chart.dds").DataSource.ReadData();
+            // Two charts of a 64x64 texture swapped side by side on a 40x20 (not power of two) canvas.
+            var plan = new TextureAtlasPlan(
+                40,
+                20,
+                [
+                    new TextureAtlasPlacement(0, size, size, 32, 32, 16, 16, 0, 0, 0),
+                    new TextureAtlasPlacement(1, size, size, 0, 0, 16, 8, 20, 4, 0),
+                ],
+                ExactCanvas: true);
+            var sources = new Dictionary<int, byte[]> { [0] = sourceBytes, [1] = sourceBytes };
+
+            var mips = TextureAtlasBuilder.BuildMipPixels(plan, sources, outputWidth: 40, outputHeight: 20);
+
+            using var sourceStream = new MemoryStream(sourceBytes);
+            using var sourceImage = Pfimage.FromStream(sourceStream);
+            Assert.Multiple(() =>
+            {
+                foreach (var (placement, width, height) in new[] { (plan.Placements[0], 16, 16), (plan.Placements[1], 16, 8) })
+                {
+                    for (var y = 0; y < height; y++)
+                    {
+                        for (var x = 0; x < width; x++)
+                        {
+                            var expected = ReadPfimPixel(sourceImage, 0, sourceImage.Stride, placement.CropX + x, placement.CropY + y);
+                            var offset = ((placement.DestinationY + y) * 40 + placement.DestinationX + x) * 4;
+                            Assert.That(
+                                (mips[0][offset + 2], mips[0][offset + 1], mips[0][offset], mips[0][offset + 3]),
+                                Is.EqualTo((expected.R, expected.G, expected.B, expected.A)),
+                                $"piece {placement.Id} texel {x},{y}");
+                        }
+                    }
+                }
+            });
+        }
+
         private static byte[] CreateSolidPng(int size, Color color)
         {
             using var bitmap = new Bitmap(size, size, PixelFormat.Format32bppArgb);

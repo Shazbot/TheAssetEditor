@@ -180,6 +180,17 @@ internal static class Program
             }
         }
 
+        var atlasLayout = PackOptimizerAtlasLayout.Charts;
+        if (options.TryGetValue("atlas-layout", out var atlasLayoutText))
+        {
+            var normalizedLayout = atlasLayoutText.Replace("-", string.Empty, StringComparison.Ordinal);
+            if (!Enum.TryParse(normalizedLayout, ignoreCase: true, out atlasLayout))
+            {
+                Console.Error.WriteLine($"Unknown --atlas-layout '{atlasLayoutText}' (bbox|charts-estimate|charts).");
+                return 2;
+            }
+        }
+
         // Bench-only cross-rigid budget overrides (defaults = production values).
         var xrDefaults = CrossRigidBudgetSettings.Default;
         double XrDouble(string key, double fallback) => options.TryGetValue(key, out var text)
@@ -275,6 +286,7 @@ internal static class Program
                 CrossRigidMerges = !options.GetValueOrDefault("cross-rigid-merges", "true").Equals("false", StringComparison.OrdinalIgnoreCase),
                 BuildAtlases = buildAtlases,
                 AtlasStageOrder = atlasStageOrder,
+                AtlasLayout = atlasLayout,
                 ChargeAtlasForLostRepack = !options.GetValueOrDefault("atlas-repack-charge", "true").Equals("false", StringComparison.OrdinalIgnoreCase),
                 DownscaleTextures = true,
                 SharedTextureRepack = true,

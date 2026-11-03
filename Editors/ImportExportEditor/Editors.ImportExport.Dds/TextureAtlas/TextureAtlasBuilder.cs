@@ -49,10 +49,13 @@ namespace Editors.ImportExport.TextureAtlas
         }
     }
 
+    // ExactCanvas: the canvas is a chart-packed layout whose size is final (a multiple of the packing
+    // unit, not a power of two); CalculateOutputDimensions then scales it without rounding up.
     public sealed record TextureAtlasPlan(
         int Width,
         int Height,
-        IReadOnlyList<TextureAtlasPlacement> Placements);
+        IReadOnlyList<TextureAtlasPlacement> Placements,
+        bool ExactCanvas = false);
 
     public readonly record struct TextureAtlasConstantColor(
         byte B,
@@ -1023,6 +1026,41 @@ namespace Editors.ImportExport.TextureAtlas
                 resolutionScale > 1.0)
             {
                 throw new ArgumentOutOfRangeException(nameof(resolutionScale));
+            }
+
+            if (plan.ExactCanvas)
+            {
+                double exactScaleX = 0;
+                double exactScaleY = 0;
+                foreach (var placement in plan.Placements)
+                {
+                    if (!sourceDimensions.TryGetValue(placement.Id, out var dimensions))
+                        continue;
+                    if (dimensions.Width <= 0 || dimensions.Height <= 0)
+                        throw new ArgumentOutOfRangeException(nameof(sourceDimensions));
+                    exactScaleX = Math.Max(exactScaleX, (double)dimensions.Width / placement.SourceWidth);
+                    exactScaleY = Math.Max(exactScaleY, (double)dimensions.Height / placement.SourceHeight);
+                }
+
+                if (exactScaleX <= 0 || exactScaleY <= 0)
+                    exactScaleX = exactScaleY = 1;
+                var exactWidth = checked((int)Math.Ceiling(plan.Width * exactScaleX * resolutionScale - 1e-6));
+                var exactHeight = checked((int)Math.Ceiling(plan.Height * exactScaleY * resolutionScale - 1e-6));
+                if (exactWidth < 4 || exactHeight < 4 || exactWidth % 4 != 0 || exactHeight % 4 != 0 ||
+                    Math.Abs(plan.Width * exactScaleX * resolutionScale - exactWidth) > 1e-3 ||
+                    Math.Abs(plan.Height * exactScaleY * resolutionScale - exactHeight) > 1e-3)
+                {
+                    throw new InvalidOperationException(
+                        $"Chart atlas canvas {plan.Width}x{plan.Height} does not scale to whole BC blocks.");
+                }
+
+                if (exactWidth > maxAtlasSize || exactHeight > maxAtlasSize)
+                {
+                    throw new InvalidOperationException(
+                        $"Channel atlas requires {exactWidth}x{exactHeight}, exceeding the {maxAtlasSize}x{maxAtlasSize} atlas limit.");
+                }
+
+                return (exactWidth, exactHeight);
             }
 
             if (sourceDimensions.Count == 0)

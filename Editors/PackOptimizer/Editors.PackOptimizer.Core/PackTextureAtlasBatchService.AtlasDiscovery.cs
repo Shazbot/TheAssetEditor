@@ -1268,8 +1268,8 @@ namespace Editors.PackOptimizer.Core
             var sharedBatch = pagePlan.Batch;
             var plan = pagePlan.Plan;
             var candidates = pageGroup.Candidates;
-            state.AtlasPlacementsGenerated += sharedBatch.Sources.Count;
-            state.AtlasPlacementsReused += candidates.Count - sharedBatch.Sources.Count;
+            state.AtlasPlacementsGenerated += GetAtlasSourceCount(sharedBatch);
+            state.AtlasPlacementsReused += candidates.Count - GetAtlasSourceCount(sharedBatch);
             state.WrappedUvPlacementsCanonicalized += sharedBatch.MappingByMesh.Values.Count(
                 x => x.WrappedUvCanonicalized);
             state.ContentDeduplicatedAtlasPlacements += sharedBatch.ContentPlacementsReused;
@@ -1464,6 +1464,7 @@ namespace Editors.PackOptimizer.Core
             }
 
             RecordAtlasPhysicalPageResidency(state, candidates, generatedPaths);
+            RecordAtlasChartPieceLog(state, atlasStem, plan, sharedBatch, generatedPaths);
             state.AtlasPlacementDiagnostics.Add(
                 BuildAtlasPlacementDiagnosticSnapshot(
                     atlasStem,

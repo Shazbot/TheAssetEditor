@@ -1381,3 +1381,10 @@ Report-only (`--atlases true --atlas-order after-repack-estimate`): the run is t
 - Predicted vs observed loss: TEB 10.5 MiB vs 5.8 MB, Albion 18.3 MiB vs 15.2 MB (the prediction is the repack's pre-closure estimate, an upper bound).
 
 Far-LOD atlases (an atlas pass limited to LOD >= 2 at reduced resolution, leaving near LODs on their old materials) were built and measured on 2026-11-03: TEB +3.65 scenario draws / 28 LOD2/3 parts for +277 s pass time, Albion nothing accepted. Removed by user decision 2026-11-03; vanilla `tmb_warsphinx_01.wsmodel` proves per-LOD materials are possible. OutputVersion 51 -> 52 comes from the charge. Details: K:\projects\assedfork-bench\atlas-charge-farlod-20261103\results.md.
+
+## 2026-11-03 Chart atlases (OutputVersion 53)
+
+`AtlasLayout` (Bbox | ChartsEstimate | Charts | ChartsAudit, default Charts, bench `--atlas-layout`): atlas batches are laid out from the used UV charts (8-px cells touched by triangles, grown by one cell, 8-connected components merged, packed with SharedRepackMaskPacker into a trimmed non-power-of-two canvas, each chart a set of rectangle placements for the existing atlas builder, per-vertex UV remap). Falls back to the rectangle plan per batch when not smaller, on a failed geometric check, or on an invalid channel size. Bbox mode and atlases-off output are byte-identical to the previous build.
+- Same accepted batches cost -53% generated BCn (Albion 84.7 -> 39.8 MiB, TEB 133.5 -> 62.5). With the gate re-run: Albion scenario draws 41.3 -> 45.6, parts 104 -> 162, resident net +5.5 -> -1.9 MiB, pack 713.6 -> 711.8 MB, repack 275.3 -> 259.7 MB; TEB 24.0 -> 29.1 draws, parts 196 -> 220, generated 141.5 -> 87.9 MiB, resident net +7.8 -> +3.6, pack 630.0 -> 614.9 MB, repack 373.6 -> 363.9 MB. Time +33 s Albion, +-0 TEB.
+- WHMM validate: no added diagnostics vs bbox. Decoded-pixel spot check (base colour, wrapped pieces included): mip0 mean diff <= 0.11; mip2 mean <= 3.4.
+- Approximations: no rotation/island pieces; geometric compose check only. Details: K:\projects\assedfork-bench\atlas-charts-20261103\results.md.

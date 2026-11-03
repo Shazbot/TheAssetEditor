@@ -1857,6 +1857,8 @@ namespace Editors.PackOptimizer.Core
         {
             state.AtlasValueGateBatchesAccepted++;
             state.AtlasValueGateCandidatesAccepted += batch.Count;
+            if (state.AtlasLayout != PackOptimizerAtlasLayout.Bbox)
+                state.AtlasChartStats.AcceptedKeys.Add(BuildAtlasChartBatchKey(batch));
             state.AtlasValueGateGeneratedBcnBytesAccepted = checked(
                 state.AtlasValueGateGeneratedBcnBytesAccepted + residency.GeneratedBcnBytes);
             state.AtlasValueGateRetiredBcnBytesAccepted = checked(
@@ -5850,6 +5852,18 @@ namespace Editors.PackOptimizer.Core
                 StringComparer.OrdinalIgnoreCase);
             try
             {
+                if (state.AtlasLayout == PackOptimizerAtlasLayout.ChartsAudit)
+                    _ = GetAtlasChartPricing(state, candidates);
+                else if (state.AtlasLayout != PackOptimizerAtlasLayout.Bbox)
+                {
+                    var pricing = GetAtlasChartPricing(state, candidates);
+                    bytes = pricing.ChartBytes;
+                    bytesBySlot = new Dictionary<string, long>(
+                        pricing.ChartBytesBySlot,
+                        StringComparer.OrdinalIgnoreCase);
+                    return true;
+                }
+
                 // The value gate only needs a conservative residency estimate. Avoid
                 // cropped-content hashing here; execution may deduplicate later and therefore
                 // use the same or less BCn memory than this estimate.

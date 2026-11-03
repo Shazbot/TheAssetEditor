@@ -536,6 +536,21 @@ namespace Editors.PackOptimizer.Core
             IReadOnlyList<AtlasCandidate> candidates,
             bool deduplicateByContent = false)
         {
+            var rectanglePlan = CreateRectangleSharedAtlasPlan(state, candidates, deduplicateByContent);
+            // Chart layout only for the plans the builder composes (content deduplication on); the value
+            // gate and the planner price a batch with the chart pricing / rectangle plan instead.
+            return state.AtlasLayout == PackOptimizerAtlasLayout.Charts &&
+                   deduplicateByContent &&
+                   TryCreateAtlasChartPlan(state, candidates, rectanglePlan, out var chartPlan)
+                ? chartPlan
+                : rectanglePlan;
+        }
+
+        private static (SharedAtlasBatch Batch, TextureAtlasPlan Plan) CreateRectangleSharedAtlasPlan(
+            BatchState state,
+            IReadOnlyList<AtlasCandidate> candidates,
+            bool deduplicateByContent)
+        {
             var mergedBatch = BuildSharedAtlasBatch(
                 state,
                 candidates,
@@ -622,8 +637,8 @@ namespace Editors.PackOptimizer.Core
                     deduplicateByContent: true);
                 sharedBatch = sharedPlan.Batch;
                 plan = sharedPlan.Plan;
-                state.AtlasPlacementsGenerated += sharedBatch.Sources.Count;
-                state.AtlasPlacementsReused += candidates.Count - sharedBatch.Sources.Count;
+                state.AtlasPlacementsGenerated += GetAtlasSourceCount(sharedBatch);
+                state.AtlasPlacementsReused += candidates.Count - GetAtlasSourceCount(sharedBatch);
                 state.WrappedUvPlacementsCanonicalized += sharedBatch.MappingByMesh.Values.Count(
                     x => x.WrappedUvCanonicalized);
                 state.ContentDeduplicatedAtlasPlacements += sharedBatch.ContentPlacementsReused;
@@ -901,6 +916,19 @@ namespace Editors.PackOptimizer.Core
                     candidates.Count,
                     candidate.Key.ToString());
                 var mapping = sharedBatch.MappingByMesh[candidate.Key];
+                if (sharedBatch.Chart != null)
+                {
+                    foreach (var vertexIndex in candidate.Model.Mesh.IndexList.Distinct())
+                    {
+                        if (vertexIndex >= candidate.Model.Mesh.VertexList.Length)
+                            throw new InvalidOperationException(
+                                $"Mesh {candidate.Key} contains invalid vertex index {vertexIndex}.");
+                    }
+
+                    RemapCandidateUvsToCharts(candidate, mapping, sharedBatch.Chart, plan);
+                }
+                else
+                {
                 var placement = plan.Placements.Single(x => x.Id == mapping.SourceId);
 
                 foreach (var vertexIndex in candidate.Model.Mesh.IndexList.Distinct())
@@ -918,6 +946,7 @@ namespace Editors.PackOptimizer.Core
                         plan.Width,
                         plan.Height);
                     candidate.Model.Mesh.VertexList[vertexIndex].Uv = new System.Numerics.Vector2(remapped.U, remapped.V);
+                }
                 }
 
                 var clonedMaterial = new XmlDocument();
@@ -1261,13 +1290,19 @@ namespace Editors.PackOptimizer.Core
             IReadOnlyList<AtlasCandidate> candidates,
             IReadOnlyDictionary<string, string> generatedPaths)
         {
-            var placements = new List<AtlasPlacementDiagnostic>(sharedBatch.Sources.Count);
+            // A chart batch is reported as its sources before the chart split; the destination is the
+            // source's place in the discarded rectangle layout (the chart layout is summarised in the
+            // "Atlas chart layout" section).
+            var chart = sharedBatch.Chart;
+            var diagnosticSources = chart?.OriginalSources ?? sharedBatch.Sources;
+            var diagnosticPlan = chart?.DiagnosticPlan ?? plan;
+            var placements = new List<AtlasPlacementDiagnostic>(diagnosticSources.Count);
             var candidatesByKey = candidates.ToDictionary(x => x.Key);
 
-            foreach (var source in sharedBatch.Sources.OrderBy(x => x.Id))
+            foreach (var source in diagnosticSources.OrderBy(x => x.Id))
             {
                 var representative = source.Representative;
-                var placement = plan.Placements.Single(x => x.Id == source.Id);
+                var placement = diagnosticPlan.Placements.Single(x => x.Id == source.Id);
                 var fullTextureSet = BuildAtlasTextureSetIdentity(representative);
                 var baseColourPath = Normalize(
                     GetTexturePath(representative.MaterialDocument, "t_xml_base_colour"));
@@ -1284,7 +1319,7 @@ namespace Editors.PackOptimizer.Core
                 var fullSetContains = new List<int>();
                 var fullSetContainedBy = new List<int>();
 
-                foreach (var other in sharedBatch.Sources)
+                foreach (var other in diagnosticSources)
                 {
                     if (other.Id == source.Id)
                         continue;

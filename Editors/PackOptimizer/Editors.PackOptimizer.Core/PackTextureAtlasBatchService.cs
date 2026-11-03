@@ -249,6 +249,7 @@ namespace Editors.PackOptimizer.Core
                 state.CrossRigidMergesEnabled =
                     crossRigidMerges || crossRigidOnly;
                 state.BuildAtlases = buildAtlases;
+                state.AtlasLayout = buildAtlases && !crossRigidOnly ? options.AtlasLayout : PackOptimizerAtlasLayout.Bbox;
                 state.AtlasAfterRepackEstimateRequested = atlasEstimateAfterRepack;
                 state.ChargeAtlasForLostRepack = options.ChargeAtlasForLostRepack &&
                     buildAtlases &&

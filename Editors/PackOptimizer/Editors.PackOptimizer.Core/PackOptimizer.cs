@@ -33,6 +33,21 @@ namespace Editors.PackOptimizer.Core
         AfterRepackEstimate = 1,
     }
 
+    /// <summary>How the atlas value gate prices (and the atlas builder lays out) a batch.</summary>
+    public enum PackOptimizerAtlasLayout
+    {
+        /// <summary>Each source texture contributes the bounding rectangle of its used UVs (the layout up to OutputVersion 52).</summary>
+        Bbox = 0,
+        /// <summary>Report-only: the value gate prices every batch with the chart-packed canvas
+        /// (gutter-dilated UV charts packed as masks) while the atlases are still built as bounding boxes.</summary>
+        ChartsEstimate = 1,
+        /// <summary>Atlases are built from the used UV charts only (default).</summary>
+        Charts = 2,
+        /// <summary>Report-only: decisions and output are the rectangle layout's; every batch the gate evaluates
+        /// is additionally priced with the chart layout and listed in the report.</summary>
+        ChartsAudit = 3,
+    }
+
     /// <summary>Optional meshoptimizer simplification flags of one editor-LOD level.</summary>
     [Flags]
     public enum EditorLodSimplifyFlags
@@ -244,6 +259,7 @@ namespace Editors.PackOptimizer.Core
         /// output is unaffected.
         /// </summary>
         public bool ChargeAtlasForLostRepack { get; init; } = true;
+        public PackOptimizerAtlasLayout AtlasLayout { get; init; } = PackOptimizerAtlasLayout.Charts;
         public bool CrossRigidOnly { get; init; }
         public bool CrossRigidMerges { get; init; }
         public bool BuildAtlases { get; init; } = true;
@@ -315,7 +331,7 @@ namespace Editors.PackOptimizer.Core
         /// (OutputVersionGoldenTests): it pins a hash of the output of the optimizer's deterministic output
         /// stages next to this number, so changing the output without bumping the version fails the test.
         /// </summary>
-        public const int OutputVersion = 52;
+        public const int OutputVersion = 53;
 
         /// <summary>
         /// Version of the consumer scan and probe results (what makes another mod relevant) and of the format

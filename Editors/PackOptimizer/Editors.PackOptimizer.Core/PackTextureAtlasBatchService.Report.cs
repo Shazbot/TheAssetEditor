@@ -1379,6 +1379,7 @@ namespace Editors.PackOptimizer.Core
                     $"Atlas value-gate scenario-estimated draw eliminations accepted: " +
                     $"{state.AtlasValueGateExpectedDrawsAccepted:N3}");
                 AppendAtlasRepackChargeReport(sb, state);
+                AppendAtlasChartLayoutReport(sb, state);
                 sb.AppendLine();
                 sb.AppendLine("Accepted atlas value-gate batch economics (worst-to-best)");
                 sb.AppendLine("---------------------------------------------------------");

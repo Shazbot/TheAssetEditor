@@ -20950,6 +20950,8 @@ oatlas_{index}.wsmodel",
             [51] = "16AFD48B29182B062A5395A8C9533AB89D5C5CD76D4E463392A3B16202ADEC9B",
             // 52: atlases-on only: the atlas value gate charges the lost shared-repack saving (ChargeAtlasForLostRepack, default on); the pinned stages run without atlases, so the hash is unchanged.
             [52] = "16AFD48B29182B062A5395A8C9533AB89D5C5CD76D4E463392A3B16202ADEC9B",
+            // 53: atlases-on only: atlases are built from the used UV charts (AtlasLayout.Charts, default); the pinned stages run without atlases, so the hash is unchanged.
+            [53] = "16AFD48B29182B062A5395A8C9533AB89D5C5CD76D4E463392A3B16202ADEC9B",
         };
 
         private static string ComputeOutputGoldenHash()

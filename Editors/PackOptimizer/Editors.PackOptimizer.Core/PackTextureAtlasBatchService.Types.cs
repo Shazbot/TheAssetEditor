@@ -1231,6 +1231,9 @@ namespace Editors.PackOptimizer.Core
             public long AtlasValueGateNetBcnBytesAccepted { get; set; }
             // ChargeAtlasForLostRepack bookkeeping (see AtlasRepackCharge.cs).
             public bool ChargeAtlasForLostRepack { get; set; }
+            // Atlas layout mode and its bookkeeping (see AtlasChartLayout.cs).
+            public PackOptimizerAtlasLayout AtlasLayout { get; set; }
+            public AtlasChartLayoutStats AtlasChartStats { get; } = new();
             public AtlasRepackLossIndex? AtlasRepackLossIndex { get; set; }
             public HashSet<string> AtlasRepackChargedTextures { get; } = new(StringComparer.OrdinalIgnoreCase);
             public long AtlasRepackChargedBytesAccepted { get; set; }
@@ -2249,7 +2252,8 @@ namespace Editors.PackOptimizer.Core
         private sealed record SharedAtlasBatch(
             List<SharedAtlasSource> Sources,
             Dictionary<MeshKey, SharedAtlasMeshMapping> MappingByMesh,
-            int ContentPlacementsReused);
+            int ContentPlacementsReused,
+            AtlasChartBatch? Chart = null);
 
         private sealed class SharedAtlasPageGroup
         {
