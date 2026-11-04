@@ -923,6 +923,12 @@ namespace Editors.PackOptimizer.Core
 
             // No-atlas rewrite tiers (report only).
             public CrossRigidNoAtlasPayloadData NoAtlas { get; set; } = null!;
+
+            // Bench-only candidate list: pooled LOD0 draws of this payload's
+            // WSModels before (per instance), strict T0 and T1 (-1 = none).
+            public int Lod0Before { get; set; } = -1;
+            public int Lod0T0 { get; set; } = -1;
+            public int Lod0T1 { get; set; } = -1;
         }
 
         // Unit-atlas estimate (report only): what one context contributes
@@ -1302,6 +1308,9 @@ namespace Editors.PackOptimizer.Core
         {
             var saved = new int[scenarioLodIndices.Count];
             var savedT0 = new int[scenarioLodIndices.Count];
+            var lod0Before = -1;
+            var lod0T0 = -1;
+            var lod0T1 = -1;
             var groupsByLod = new string[scenarioLodIndices.Count][][];
             var noAtlas = new CrossRigidNoAtlasPayloadData(
                 scenarioLodIndices.Count);
@@ -1331,6 +1340,12 @@ namespace Editors.PackOptimizer.Core
                     instances);
                 saved[index] = perInstanceDraws - tierDraws[1];
                 savedT0[index] = perInstanceDraws - tierDraws[0];
+                if (scenarioLodIndices[index] == 0)
+                {
+                    lod0Before = perInstanceDraws;
+                    lod0T0 = tierDraws[0];
+                    lod0T1 = tierDraws[1];
+                }
                 var lodParts = BuildCrossRigidIdealMergeParts(state, instances);
                 RecordCrossRigidNoAtlasLodData(
                     noAtlas,
@@ -1379,6 +1394,9 @@ namespace Editors.PackOptimizer.Core
                     .OrderBy(material => material, StringComparer.Ordinal)
                     .ToArray());
             builtPayload.NoAtlas = noAtlas;
+            builtPayload.Lod0Before = lod0Before;
+            builtPayload.Lod0T0 = lod0T0;
+            builtPayload.Lod0T1 = lod0T1;
             return builtPayload;
         }
 

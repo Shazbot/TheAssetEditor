@@ -1776,6 +1776,30 @@ namespace Editors.PackOptimizer.Core
                 state,
                 meshKey);
             var identityKey = (meshKey, normalizedMaterialPath, boundaryIdentity);
+            if (state.CrossRigidCeilingActive)
+            {
+                // Bench-only ceiling test: the T1 identity (material identity
+                // without the four atlasable texture slots).
+                if (!state.CrossRigidCeilingPartIdentityCache.TryGetValue(
+                        identityKey,
+                        out var ceilingIdentity))
+                {
+                    ceilingIdentity = new CrossRigidPartIdentity(
+                        string.Join(
+                            "\u001e",
+                            boundaryIdentity,
+                            modelIdentity,
+                            GetCrossRigidIdealMergeMaterialIdentity(
+                                state,
+                                normalizedMaterialPath,
+                                1)));
+                    state.CrossRigidCeilingPartIdentityCache[identityKey] =
+                        ceilingIdentity;
+                }
+
+                return ceilingIdentity;
+            }
+
             if (!state.CrossRigidSourcePartIdentityCache.TryGetValue(
                     identityKey,
                     out var partIdentity))

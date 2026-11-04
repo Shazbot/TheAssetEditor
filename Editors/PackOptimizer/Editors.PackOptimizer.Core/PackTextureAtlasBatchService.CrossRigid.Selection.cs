@@ -95,6 +95,7 @@ namespace Editors.PackOptimizer.Core
 
             var selectionCandidates =
                 new List<CrossRigidPayloadSelectionEntry>();
+            var ceilingPayloadIds = new HashSet<string>(StringComparer.Ordinal);
 
             foreach (var payload in
                      state.CrossRigidGeneratedPayloadAnalysisEntries)
@@ -124,6 +125,9 @@ namespace Editors.PackOptimizer.Core
                 var relevantPlans = isPrimary
                     ? primaryPlans
                     : allPlans;
+                // Bench-only ceiling test: no benefit / cost gates.
+                if (IsCrossRigidCeilingPayload(state, allPlans))
+                    ceilingPayloadIds.Add(payload.GeneratedPayloadId);
                 var expectedDraws = relevantPlans.Sum(plan =>
                     plan.ExpectedArmyDrawCallsEliminated);
                 var generatedGeometryBytes =
@@ -158,7 +162,8 @@ namespace Editors.PackOptimizer.Core
                 }
                 else if (relevantVmdCount == 1 &&
                          expectedDraws <
-                         MinimumCrossRigidSingleVmdExpectedArmyDraw)
+                         MinimumCrossRigidSingleVmdExpectedArmyDraw &&
+                         !ceilingPayloadIds.Contains(payload.GeneratedPayloadId))
                 {
                     decision =
                         CrossRigidPayloadSelectionDecision
@@ -445,9 +450,12 @@ namespace Editors.PackOptimizer.Core
                         continue;
                     }
 
+                    var isCeilingCandidate = ceilingPayloadIds.Contains(
+                        candidate.GeneratedPayloadId);
                     if (candidate.VmdCount == 1 &&
                         marginalExpectedDraws <
-                        MinimumCrossRigidSingleVmdExpectedArmyDraw)
+                        MinimumCrossRigidSingleVmdExpectedArmyDraw &&
+                        !isCeilingCandidate)
                     {
                         state.CrossRigidPayloadSelectionEntries.Add(
                             effectiveCandidate with
@@ -465,8 +473,9 @@ namespace Editors.PackOptimizer.Core
 
                     // Marginal benefit only shrinks as more payloads are
                     // selected, so this per-payload rejection is final.
-                    var ceilingDecision =
-                        GetCrossRigidPerPayloadCostCeilingDecision(
+                    var ceilingDecision = isCeilingCandidate
+                        ? null
+                        : GetCrossRigidPerPayloadCostCeilingDecision(
                             candidate,
                             marginalExpectedDraws);
                     if (ceilingDecision != null)
@@ -489,7 +498,8 @@ namespace Editors.PackOptimizer.Core
                     var projectedExpectedResidentGeometryBytes =
                         acceptedExpectedResidentGeometryBytes +
                         candidate.ExpectedResidentGeneratedGeometryBytes;
-                    if (projectedExpectedResidentGeometryBytes >
+                    if (!isCeilingCandidate &&
+                        projectedExpectedResidentGeometryBytes >
                         projectedExpectedDraws *
                         MaxCrossRigidExpectedResidentGeometryBytesPerExpectedArmyDraw)
                     {
@@ -504,7 +514,8 @@ namespace Editors.PackOptimizer.Core
                     var projectedGeneratedGeometryBytes =
                         acceptedGeneratedGeometryBytes +
                         candidate.GeneratedGeometryBytes;
-                    if (projectedGeneratedGeometryBytes >
+                    if (!isCeilingCandidate &&
+                        projectedGeneratedGeometryBytes >
                         projectedExpectedDraws *
                         MaxCrossRigidGeneratedGeometryBytesPerExpectedArmyDraw)
                     {
@@ -516,7 +527,8 @@ namespace Editors.PackOptimizer.Core
                         continue;
                     }
 
-                    if (projectedGeneratedGeometryBytes >
+                    if (!isCeilingCandidate &&
+                        projectedGeneratedGeometryBytes >
                         MaxCrossRigidGeneratedGeometryGrowthBytes)
                     {
                         state.CrossRigidPayloadSelectionEntries.Add(
@@ -533,12 +545,17 @@ namespace Editors.PackOptimizer.Core
                         continue;
                     }
 
-                    acceptedGeneratedGeometryBytes =
-                        projectedGeneratedGeometryBytes;
-                    acceptedExpectedResidentGeometryBytes =
-                        projectedExpectedResidentGeometryBytes;
-                    acceptedExpectedDraws =
-                        projectedExpectedDraws;
+                    // Ceiling payloads stay out of the shared budgets so the
+                    // other units select exactly as in a default run.
+                    if (!isCeilingCandidate)
+                    {
+                        acceptedGeneratedGeometryBytes =
+                            projectedGeneratedGeometryBytes;
+                        acceptedExpectedResidentGeometryBytes =
+                            projectedExpectedResidentGeometryBytes;
+                        acceptedExpectedDraws =
+                            projectedExpectedDraws;
+                    }
 
                     foreach (var occurrence in
                              compatibleOccurrences)

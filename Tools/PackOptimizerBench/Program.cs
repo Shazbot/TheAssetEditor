@@ -262,6 +262,19 @@ internal static class Program
         if (CrossRigidBudgetSettings.Current != xrDefaults)
             Console.WriteLine($"Cross-rigid budget override: {CrossRigidBudgetSettings.Current}");
 
+        // Bench-only ceiling test (default off): merge the listed units' variant configurations by the
+        // T1 shared-atlas identity, ignoring material/texture identity (the units look wrong in game).
+        // --debug-ceiling-units <unit keys or root VMD paths, comma separated>, --debug-ceiling-list <tsv path>.
+        if (options.TryGetValue("debug-ceiling-units", out var ceilingUnitsText))
+        {
+            CrossRigidDebugCeiling.UnitKeys = ceilingUnitsText
+                .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            Console.WriteLine($"DEBUG CEILING units (output is a throwaway test pack): {string.Join(", ", CrossRigidDebugCeiling.UnitKeys)}");
+        }
+
+        if (options.TryGetValue("debug-ceiling-list", out var ceilingListPath))
+            CrossRigidDebugCeiling.ListPath = ceilingListPath;
+
         // Bench-only shared texture repack saving gates (defaults = production values).
         var repackDefaults = SharedRepackThresholdSettings.Default;
         SharedRepackThresholdSettings.Current = repackDefaults with

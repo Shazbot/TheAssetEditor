@@ -3253,6 +3253,10 @@ namespace Editors.PackOptimizer.Core
                 return false;
             }
 
+            // Bench-only ceiling test: merge this payload by the T1 identity.
+            var ceilingPayload =
+                state.CrossRigidCeilingVmds.Contains(plan.VmdPath);
+            state.CrossRigidCeilingActive = ceilingPayload;
             try
             {
                 var componentsByWsModel =
@@ -3434,7 +3438,10 @@ namespace Editors.PackOptimizer.Core
                                         .Select(part => part.Model)
                                         .ToArray()));
                             outputMaterials.Add(
-                                orderedBin
+                                ceilingPayload
+                                    ? GetCrossRigidCeilingBinMaterial(
+                                        orderedBin)
+                                    : orderedBin
                                     .OrderBy(
                                         part => Normalize(
                                             part.MaterialPath),
@@ -3453,6 +3460,18 @@ namespace Editors.PackOptimizer.Core
                             $"LOD {generatedLodIndex} emitted {outputModels.Count} draw(s), " +
                             $"but analysis selected {lodPlan.OutputDrawsAfterCrossRigidMerge}";
                         return false;
+                    }
+
+                    if (ceilingPayload && generatedLodIndex == 0)
+                    {
+                        LogCrossRigidCeilingPayload(
+                            state,
+                            plan,
+                            generatedRigidPath,
+                            sourceParts.Count,
+                            outputModels.Count,
+                            sourceLodByWsModel,
+                            componentsByWsModel);
                     }
 
                     generatedModels[generatedLodIndex] =
@@ -3570,6 +3589,10 @@ namespace Editors.PackOptimizer.Core
             {
                 reason = ex.Message;
                 return false;
+            }
+            finally
+            {
+                state.CrossRigidCeilingActive = false;
             }
         }
 

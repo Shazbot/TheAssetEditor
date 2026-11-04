@@ -906,7 +906,8 @@ namespace Editors.PackOptimizer.Core
             // The analysis depends only on the ordered source components, so
             // the same combination reached through other VMDs / attachments
             // reuses it. The analyses are immutable records.
-            var cacheKey = string.Join(
+            var cacheKey = (state.CrossRigidCeilingActive ? "ceiling\u001d" : "") +
+                string.Join(
                 "\u001e",
                 instances.Select(item =>
                     string.Join(

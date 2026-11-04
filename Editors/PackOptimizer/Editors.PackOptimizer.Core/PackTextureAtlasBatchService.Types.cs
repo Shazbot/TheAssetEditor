@@ -1421,6 +1421,14 @@ namespace Editors.PackOptimizer.Core
                 new(StringComparer.Ordinal);
             public Dictionary<MeshKey, string> CrossRigidSourceMeshMergeIdentityCache { get; } =
                 [];
+            // Bench-only ceiling test (CrossRigidDebugCeiling): root VMDs whose
+            // cross-rigid plans merge by the T1 identity, and whether the
+            // analysis / emission currently works on one of them.
+            public HashSet<string> CrossRigidCeilingVmds { get; } =
+                new(StringComparer.OrdinalIgnoreCase);
+            public bool CrossRigidCeilingActive { get; set; }
+            public Dictionary<(MeshKey Mesh, string MaterialPath, string Boundary), CrossRigidPartIdentity>
+                CrossRigidCeilingPartIdentityCache { get; } = [];
             public Dictionary<string, string> CrossRigidMaterialMergeIdentityCache { get; } =
                 new(StringComparer.OrdinalIgnoreCase);
             public Dictionary<string, CrossRigidLodAnalysis[]>

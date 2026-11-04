@@ -86,6 +86,8 @@ namespace Editors.PackOptimizer.Core
             state.CrossRigidMaterialMergeIdentityCache.Clear();
             state.CrossRigidSourcePartIdentityCache.Clear();
             state.CrossRigidLodAnalysisCache.Clear();
+            state.CrossRigidCeilingPartIdentityCache.Clear();
+            ResolveCrossRigidCeilingVmds(state, vmdRoots);
             var crossRigidAnalysisStage = Stopwatch.StartNew();
 
             var rigidCache = new Dictionary<string, RmvFile>(
@@ -112,6 +114,7 @@ namespace Editors.PackOptimizer.Core
             for (var vmdIndex = 0; vmdIndex < vmdRoots.Count; vmdIndex++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                state.CrossRigidCeilingActive = false;
                 var vmdPath = Normalize(vmdRoots[vmdIndex]);
                 ReportProgress(
                     progress,
@@ -274,6 +277,9 @@ namespace Editors.PackOptimizer.Core
                             rigidCache,
                             baselineComponents));
 
+                // Bench-only ceiling test: plan this VMD with the T1 identity.
+                state.CrossRigidCeilingActive =
+                    state.CrossRigidCeilingVmds.Contains(vmdPath);
                 foreach (var configuration in configurations
                              .Where(configuration =>
                                  configuration.Probability > 0 &&
@@ -513,7 +519,10 @@ namespace Editors.PackOptimizer.Core
                         var generatedPayloadKey =
                             BuildCrossRigidGeneratedPayloadKey(
                                 sourceInstances,
-                                lodAnalyses);
+                                lodAnalyses) +
+                            (state.CrossRigidCeilingActive
+                                ? "\u001fceiling"
+                                : string.Empty);
                         var rewritePlanId = ContentHash(string.Join(
                             "\u001f",
                             rewritePlanKey,
@@ -545,6 +554,8 @@ namespace Editors.PackOptimizer.Core
                 }
             }
 
+            state.CrossRigidCeilingActive = false;
+            WriteCrossRigidCeilingCandidateList(state);
             FinalizeCrossRigidIdealMergeTextureCost(state);
             state.CrossRigidTimingDetails["Analyze: enumerate candidates"] =
                 crossRigidAnalysisStage.Elapsed;
