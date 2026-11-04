@@ -248,7 +248,11 @@ namespace Editors.PackOptimizer.Core
             // Sensitivity only: the same probability without the VMD-root
             // fallback (units that field the exact WSModels, no category-level
             // root consumer). Null: not reported.
-            Func<IReadOnlyCollection<string>, double>? AtlasTargetsOnlyProbability = null);
+            Func<IReadOnlyCollection<string>, double>? AtlasTargetsOnlyProbability = null,
+            // Unit-atlas estimate: maps a (synthetic, per-unit) material name
+            // of a payload group back to the name WsModelMaterials and
+            // MaterialTextures use. Null: identity.
+            Func<string, string>? CanonicalMaterial = null);
 
         internal readonly record struct SharedAtlasScenarioCredit(
             double Credit,
@@ -594,7 +598,11 @@ namespace Editors.PackOptimizer.Core
                 var materials = eligible[index].Groups
                     .SelectMany(group => group)
                     .ToHashSet(comparer);
-                payloadMaterials[index] = materials;
+                payloadMaterials[index] = scenario.CanonicalMaterial == null
+                    ? materials
+                    : materials
+                        .Select(scenario.CanonicalMaterial)
+                        .ToHashSet(comparer);
                 payloadTextures[index] = materials
                     .SelectMany(material =>
                         prepared.MaterialInfo[material].Textures)
@@ -1090,7 +1098,8 @@ namespace Editors.PackOptimizer.Core
                 BatchState state,
                 CrossRigidSharedAtlasIndex index,
                 IReadOnlyList<CrossRigidIdealMergePayload> allPayloads,
-                Func<string, SharedAtlasMaterial> getMaterial)
+                Func<string, SharedAtlasMaterial> getMaterial,
+                IEnumerable<string>? extraMaterials = null)
         {
             if (index.ScenarioContext != null)
                 return index.ScenarioContext;
@@ -1156,6 +1165,12 @@ namespace Editors.PackOptimizer.Core
                                      payload.QualifyingMaterialGroups)
                                  .SelectMany(group => group)
                                  .Distinct(StringComparer.OrdinalIgnoreCase))
+                    {
+                        foreach (var texture in getMaterial(material).Textures)
+                            targets.Add(Normalize(texture.Path));
+                    }
+
+                    foreach (var material in extraMaterials ?? [])
                     {
                         foreach (var texture in getMaterial(material).Textures)
                             targets.Add(Normalize(texture.Path));

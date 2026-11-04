@@ -883,9 +883,14 @@ namespace Editors.PackOptimizer.Core
             int[] scenarioLodIndices,
             int[] savedT0DrawsByScenarioLod,
             string[][][] qualifyingMaterialGroupsByScenarioLod,
-            long farGeometryBytes)
+            long farGeometryBytes,
+            string[]? allMaterials = null)
         {
             public string Key { get; } = key;
+            // Unit-atlas estimate (report only): every distinct normalized
+            // material path of every part, over all LOD rows of the payload's
+            // WSModels.
+            public string[] AllMaterials { get; } = allMaterials ?? [];
             // Distinct material-path groups (sorted) of T1 identity groups
             // with >= 2 strict identities, over the scenario LODs.
             public string[][] QualifyingMaterialGroups { get; } =
@@ -920,12 +925,21 @@ namespace Editors.PackOptimizer.Core
             public CrossRigidNoAtlasPayloadData NoAtlas { get; set; } = null!;
         }
 
+        // Unit-atlas estimate (report only): what one context contributes
+        // to one payload (the payload's own totals add up over contexts).
+        private sealed record CrossRigidIdealMergeContextPayload(
+            CrossRigidIdealMergePayload Payload,
+            double T1Saving,
+            double T0Saving,
+            double Mass);
+
         private sealed record CrossRigidIdealMergeContext(
             string VmdPath,
             string AttachmentIdentity,
             int ConfigurationCount,
             double T1Saving,
-            CrossRigidIdealMergePayload[] Payloads)
+            CrossRigidIdealMergePayload[] Payloads,
+            CrossRigidIdealMergeContextPayload[]? PayloadStats = null)
         {
             public long PayloadGeometryBytes =>
                 Payloads.Sum(payload => payload.GeometryBytes);
@@ -1161,6 +1175,9 @@ namespace Editors.PackOptimizer.Core
                 double contextSaving = 0;
                 var contextPayloads =
                     new HashSet<CrossRigidIdealMergePayload>();
+                var contextPayloadStats =
+                    new Dictionary<CrossRigidIdealMergePayload,
+                        (double T1, double T0, double Mass)>();
                 foreach (var configuration in configurations)
                 {
                     if (configuration.Probability <= 0)
@@ -1218,11 +1235,15 @@ namespace Editors.PackOptimizer.Core
                         continue;
 
                     double weightedSaved = 0;
+                    double weightedSavedT0 = 0;
                     for (var index = 0; index < unitWeights.Length; index++)
                     {
                         weightedSaved +=
                             unitWeights[index] *
                             payload.SavedDrawsByScenarioLod[index];
+                        weightedSavedT0 +=
+                            unitWeights[index] *
+                            payload.SavedT0DrawsByScenarioLod[index];
                     }
 
                     for (var index = 0; index < unitWeights.Length; index++)
@@ -1241,6 +1262,11 @@ namespace Editors.PackOptimizer.Core
                     payload.Saving += saving;
                     contextSaving += saving;
                     contextPayloads.Add(payload);
+                    var previous = contextPayloadStats.GetValueOrDefault(payload);
+                    contextPayloadStats[payload] = (
+                        previous.T1 + saving,
+                        previous.T0 + configuration.Probability * weightedSavedT0,
+                        previous.Mass + configuration.Probability);
                 }
 
                 // Normalise by the context's probability sum only when it
@@ -1253,7 +1279,14 @@ namespace Editors.PackOptimizer.Core
                     attachmentIdentity,
                     configurationCount,
                     contextSaving,
-                    contextPayloads.ToArray()));
+                    contextPayloads.ToArray(),
+                    contextPayloadStats
+                        .Select(entry => new CrossRigidIdealMergeContextPayload(
+                            entry.Key,
+                            entry.Value.T1,
+                            entry.Value.T0,
+                            entry.Value.Mass))
+                        .ToArray()));
             }
 
             accounting.MeanEntityGeometryBytesByVmd[vmdPath] =
@@ -1336,7 +1369,15 @@ namespace Editors.PackOptimizer.Core
                     GetCrossRigidIdealMergeWsModelFarGeometryBytes(
                         state,
                         component,
-                        scenarioLodIndices)));
+                        scenarioLodIndices)),
+                components
+                    .SelectMany(component => component.MaterialAssignments)
+                    .SelectMany(row => row)
+                    .Select(Normalize)
+                    .Where(material => material.Length != 0)
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .OrderBy(material => material, StringComparer.Ordinal)
+                    .ToArray());
             builtPayload.NoAtlas = noAtlas;
             return builtPayload;
         }
@@ -1720,6 +1761,18 @@ namespace Editors.PackOptimizer.Core
                     $"8 -> {FormatMiB(8 * meanTotalBytes)}, " +
                     $"16 -> {FormatMiB(16 * meanTotalBytes)}, " +
                     $"32 -> {FormatMiB(32 * meanTotalBytes)}");
+            }
+
+            try
+            {
+                lines.AddRange(
+                    BuildCrossRigidUnitAtlasReport(state, baselineTotal));
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                lines.Add(
+                    "  Unit-wide atlas estimate: unavailable (" +
+                    ex.GetType().Name + ": " + ex.Message + ")");
             }
 
             return lines;

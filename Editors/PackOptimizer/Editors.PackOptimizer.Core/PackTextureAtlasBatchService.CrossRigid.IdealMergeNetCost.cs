@@ -115,7 +115,10 @@ namespace Editors.PackOptimizer.Core
             bool GeneratedOnly = false,
             // Scenario accounting: the 256x256 UV0 coverage grid of a texture
             // (null = not measured / tiled: the chart layout fills its crop).
-            Func<string, ulong[]?>? GetCoverageGrid = null);
+            Func<string, ulong[]?>? GetCoverageGrid = null,
+            // Unit-atlas estimate: precomputed cost of a component (null =
+            // the dry run of CostCrossRigidSharedAtlasComponent).
+            Func<string[], SharedAtlasComponentCost>? CostComponent = null);
 
         internal sealed record SharedAtlasComponentCost(
             string[] Materials,
@@ -442,15 +445,18 @@ namespace Editors.PackOptimizer.Core
             var chartWidthResult = 0;
             var chartHeightResult = 0;
             if (primary.Fits &&
-                input.MipShift == 0 &&
                 input.GetCoverageGrid != null)
             {
                 var scales = new[] { double.MaxValue, 0.0, 0.0 };
                 BytesWithChart(primary.Width, primary.Height, 0, 0, scales);
                 var canvas = TryPlanCrossRigidSharedAtlasChartPage(
                     sized.Select(item => (
-                            item.Info!.Width,
-                            item.Info.Height,
+                            ShiftCrossRigidSharedAtlasSize(
+                                item.Info!.Width,
+                                input.MipShift),
+                            ShiftCrossRigidSharedAtlasSize(
+                                item.Info.Height,
+                                input.MipShift),
                             GetCrossRigidSharedAtlasChartGrid(
                                 input,
                                 item.Path,
@@ -581,9 +587,10 @@ namespace Editors.PackOptimizer.Core
             {
                 foreach (var material in components[index])
                     componentIndexByMaterial[material] = index;
-                costs[index] = CostCrossRigidSharedAtlasComponent(
-                    components[index],
-                    input);
+                costs[index] = input.CostComponent?.Invoke(components[index]) ??
+                               CostCrossRigidSharedAtlasComponent(
+                                   components[index],
+                                   input);
             }
 
             // Payload -> components it needs; credited only when all fit.
@@ -930,6 +937,9 @@ namespace Editors.PackOptimizer.Core
             // plus the UV0 tiling reason when coverage is known).
             public Dictionary<string, SharedAtlasMaterial> FarMaterials { get; } =
                 new(StringComparer.OrdinalIgnoreCase);
+            // Unit atlas: material-level checks only, tiling allowed.
+            public Dictionary<string, SharedAtlasMaterial> UnitMaterials { get; } =
+                new(StringComparer.OrdinalIgnoreCase);
             // Scenario accounting (IdealMergeScenarioCost), built on first use.
             public CrossRigidSharedAtlasScenarioContext? ScenarioContext { get; set; }
         }
@@ -1213,10 +1223,19 @@ namespace Editors.PackOptimizer.Core
             IReadOnlyList<CrossRigidIdealMergePayload> acceptedPayloads,
             bool farMode = false,
             int mipShift = 0,
-            bool withCharts = false)
+            bool withCharts = false,
+            bool unitMode = false,
+            bool blockTiled = false)
         {
             var index = GetCrossRigidSharedAtlasIndex(state);
             var coverage = state.VanillaTextureCoverage;
+            // Unit atlas: material-level eligibility only (the generated
+            // merged meshes are new geometry, source rigids are not
+            // rewritten); the UV0 tiling reason of the far atlas only when
+            // blockTiled (a tiled texture is otherwise one filled chart, as in
+            // Phase 0). The source textures stay retirable.
+            var materialLevelOnly = farMode || unitMode;
+            var tiledBlocks = farMode || (unitMode && blockTiled);
             return new SharedAtlasCostInput(
                 acceptedPayloads
                     .Select(payload => farMode
@@ -1239,15 +1258,19 @@ namespace Editors.PackOptimizer.Core
                     .ToArray(),
                 material =>
                 {
-                    var cache = farMode ? index.FarMaterials : index.Materials;
+                    var cache = tiledBlocks
+                        ? index.FarMaterials
+                        : materialLevelOnly
+                            ? index.UnitMaterials
+                            : index.Materials;
                     if (!cache.TryGetValue(material, out var info))
                     {
                         info = BuildCrossRigidSharedAtlasMaterial(
                             state,
                             index,
                             material,
-                            !farMode);
-                        if (farMode && info.IneligibleReason == null)
+                            !materialLevelOnly);
+                        if (tiledBlocks && info.IneligibleReason == null)
                         {
                             var basePath = info.Textures
                                 .FirstOrDefault(texture => texture.Slot.Equals(
@@ -1313,7 +1336,7 @@ namespace Editors.PackOptimizer.Core
                 index.RepackTextures,
                 mipShift,
                 farMode,
-                withCharts && !farMode
+                (withCharts || unitMode) && !farMode
                     ? texture => coverage != null &&
                                  coverage.Entries.TryGetValue(texture, out var entry) &&
                                  entry.Finalized &&
