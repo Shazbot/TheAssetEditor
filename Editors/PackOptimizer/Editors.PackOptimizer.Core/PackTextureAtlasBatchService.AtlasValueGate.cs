@@ -4624,8 +4624,26 @@ namespace Editors.PackOptimizer.Core
         private static AtlasValueGateSourceTextureConsumerProbability
             GetExpectedArmySourceTextureConsumerProbability(
                 BatchState state,
-                AtlasValueGateScenarioConsumerProjection projection)
+                AtlasValueGateScenarioConsumerProjection projection,
+                // Report-only: share of each target path that still consumes
+                // the texture (null: all 1, the gate's behaviour).
+                IReadOnlyDictionary<string, double>? targetWeights = null)
         {
+            if (targetWeights != null)
+            {
+                // A fully displaced target no longer consumes the texture, so it
+                // neither counts nor needs a unit mapping (as a proposed rewrite
+                // is dropped from the gate's proposed projection).
+                projection = projection with
+                {
+                    TargetAssetPaths = projection.TargetAssetPaths
+                        .Where(path => targetWeights.GetValueOrDefault(
+                            Normalize(path),
+                            1.0) > 0)
+                        .ToArray(),
+                };
+            }
+
             if (!projection.IsResolved)
             {
                 return new AtlasValueGateSourceTextureConsumerProbability(
@@ -4683,10 +4701,22 @@ namespace Editors.PackOptimizer.Core
                 }
             }
 
-            var probability = GetExpectedArmyResidentProbability(
-                state,
-                projection.TargetAssetPaths,
-                projection.FallbackVmdRoots);
+            var probability = targetWeights == null
+                ? GetExpectedArmyResidentProbability(
+                    state,
+                    projection.TargetAssetPaths,
+                    projection.FallbackVmdRoots)
+                : GetExpectedArmyResidentProbability(
+                    model,
+                    projection.TargetAssetPaths
+                        .Where(path => targetWeights.GetValueOrDefault(
+                            Normalize(path),
+                            1.0) > 0)
+                        .ToArray(),
+                    projection.FallbackVmdRoots,
+                    state.CancellationToken,
+                    excludedUnitIds: null,
+                    targetWeights: targetWeights);
             return new AtlasValueGateSourceTextureConsumerProbability(
                 Math.Clamp(probability, 0.0, 1.0),
                 true);

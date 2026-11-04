@@ -896,6 +896,10 @@ namespace Editors.PackOptimizer.Core
             public bool IsPayload { get; } =
                 savedDrawsByScenarioLod.Any(saved => saved > 0);
             public double Saving { get; set; }
+            // Report only (scenario accounting): sum of the probabilities of
+            // the configurations that resolve to this payload, over every
+            // context, whether or not the payload saves draws.
+            public double ConfigurationMass { get; set; }
 
             // Phase 0b (report only): the same saving split by scenario LOD
             // (T1 and strict T0, army-weighted like Saving), the qualifying
@@ -1205,6 +1209,7 @@ namespace Editors.PackOptimizer.Core
                         accounting.Payloads[key] = payload;
                     }
 
+                    payload.ConfigurationMass += configuration.Probability;
                     AccumulateCrossRigidNoAtlasSaving(
                         payload,
                         configuration.Probability,
@@ -1582,6 +1587,22 @@ namespace Editors.PackOptimizer.Core
                     // Report-only diagnostic: never fails the run.
                     lines.Add(
                         "        shared-atlas net cost: unavailable (" +
+                        ex.GetType().Name + ": " + ex.Message + ")");
+                }
+
+                try
+                {
+                    lines.AddRange(
+                        BuildCrossRigidSharedAtlasScenarioReport(
+                            state,
+                            atlasPayloads,
+                            payloads,
+                            baselineTotal));
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    lines.Add(
+                        "        shared-atlas scenario accounting: unavailable (" +
                         ex.GetType().Name + ": " + ex.Message + ")");
                 }
             }

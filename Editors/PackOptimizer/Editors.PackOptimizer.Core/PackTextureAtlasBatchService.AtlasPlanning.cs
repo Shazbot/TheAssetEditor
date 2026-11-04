@@ -2320,7 +2320,11 @@ namespace Editors.PackOptimizer.Core
             IReadOnlyCollection<string> targetAssetPaths,
             IEnumerable<string> fallbackRoots,
             CancellationToken cancellationToken = default,
-            IReadOnlySet<string>? excludedUnitIds = null)
+            IReadOnlySet<string>? excludedUnitIds = null,
+            // Report-only (shared-atlas scenario accounting): the share of a target
+            // asset's use that still counts as a consumer (1 = default). Null keeps
+            // the original arithmetic bit for bit.
+            IReadOnlyDictionary<string, double>? targetWeights = null)
         {
             if (model == null || model.PlayerCultureWeights.Count == 0)
                 return 0;
@@ -2406,12 +2410,19 @@ namespace Editors.PackOptimizer.Core
                                     continue;
 
                                 exactRoles.Add(role);
-                                var perEntityPresenceProbability = configurations
-                                    .Where(configuration =>
-                                        configuration.WsModelOccurrences.Any(entry =>
-                                            entry.Value > 0 &&
-                                            normalizedTargets.Contains(entry.Key)))
-                                    .Sum(configuration => configuration.Probability);
+                                var perEntityPresenceProbability = targetWeights == null
+                                    ? configurations
+                                        .Where(configuration =>
+                                            configuration.WsModelOccurrences.Any(entry =>
+                                                entry.Value > 0 &&
+                                                normalizedTargets.Contains(entry.Key)))
+                                        .Sum(configuration => configuration.Probability)
+                                    : configurations.Sum(configuration =>
+                                        configuration.Probability *
+                                        GetWeightedConfigurationShare(
+                                            configuration.WsModelOccurrences,
+                                            normalizedTargets,
+                                            targetWeights));
                                 perEntityPresenceProbability = Math.Clamp(
                                     perEntityPresenceProbability,
                                     0.0,
@@ -2452,7 +2463,12 @@ namespace Editors.PackOptimizer.Core
 
                                     expectedPresenceByRole[role] =
                                         expectedPresenceByRole.GetValueOrDefault(role) +
-                                        expectedOccurrencesPerEntity;
+                                        (targetWeights == null
+                                            ? expectedOccurrencesPerEntity
+                                            : expectedOccurrencesPerEntity *
+                                              targetWeights.GetValueOrDefault(
+                                                  wsModelPath,
+                                                  1.0));
                                 }
                             }
 
@@ -2515,6 +2531,30 @@ namespace Editors.PackOptimizer.Core
                 probabilitiesByCulture,
                 model.PlayerCultureWeights,
                 model.OpponentCultureWeights);
+        }
+
+        // 1 - product of (1 - weight) over the configuration's targets that still
+        // count; 0 when it holds none.
+        private static double GetWeightedConfigurationShare(
+            IReadOnlyDictionary<string, int> occurrences,
+            IReadOnlySet<string> targets,
+            IReadOnlyDictionary<string, double> weights)
+        {
+            var none = 1.0;
+            var any = false;
+            foreach (var (path, count) in occurrences)
+            {
+                if (count <= 0 || !targets.Contains(path))
+                    continue;
+
+                any = true;
+                none *= 1.0 - Math.Clamp(
+                    weights.GetValueOrDefault(path, 1.0),
+                    0.0,
+                    1.0);
+            }
+
+            return any ? 1.0 - none : 0.0;
         }
 
         private static double GetWeightedCultureAverage(

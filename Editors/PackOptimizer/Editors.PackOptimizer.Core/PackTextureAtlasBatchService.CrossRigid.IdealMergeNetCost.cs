@@ -85,7 +85,10 @@ namespace Editors.PackOptimizer.Core
             string Key,
             double Saving,
             long GeometryBytes,
-            string[][] Groups);
+            string[][] Groups,
+            // Scenario accounting: sum of the probabilities of the
+            // configurations that resolve to this payload.
+            double ConfigurationMass = 0);
 
         internal sealed record SharedAtlasRepackTexture(
             string Texture,
@@ -109,7 +112,10 @@ namespace Editors.PackOptimizer.Core
             int MipShift = 0,
             // Phase 0b: the atlas lives only in a generated payload, source
             // textures stay untouched: nothing is retired, no repack is lost.
-            bool GeneratedOnly = false);
+            bool GeneratedOnly = false,
+            // Scenario accounting: the 256x256 UV0 coverage grid of a texture
+            // (null = not measured / tiled: the chart layout fills its crop).
+            Func<string, ulong[]?>? GetCoverageGrid = null);
 
         internal sealed record SharedAtlasComponentCost(
             string[] Materials,
@@ -120,7 +126,16 @@ namespace Editors.PackOptimizer.Core
             long AtlasBytes,
             long AtlasBytesFullRect,
             int ChannelCount,
-            int SubBlockCrops = 0);
+            int SubBlockCrops = 0,
+            // Chart layout (coverage-grid mask packer); -1 = not computed.
+            long AtlasBytesCharts = -1,
+            int ChartCanvasWidth = 0,
+            int ChartCanvasHeight = 0)
+        {
+            public long ChartBytes => AtlasBytesCharts >= 0
+                ? AtlasBytesCharts
+                : AtlasBytes;
+        }
 
         internal sealed record SharedAtlasCurvePoint(
             int Rank,
@@ -304,6 +319,14 @@ namespace Editors.PackOptimizer.Core
             var full = Plan(false);
 
             long Bytes(int pageWidth, int pageHeight)
+                => BytesWithChart(pageWidth, pageHeight, 0, 0, null);
+
+            long BytesWithChart(
+                int pageWidth,
+                int pageHeight,
+                int canvasWidth,
+                int canvasHeight,
+                double[]? minimumScale)
             {
                 long total = 0;
                 foreach (var channel in AtlasChannels)
@@ -366,15 +389,93 @@ namespace Editors.PackOptimizer.Core
                         item.Info.KeepAlphaSlots.Contains(
                             channel.Slot,
                             StringComparer.OrdinalIgnoreCase));
-                    total += CalculateBcnMipChainBytes(
+                    var blockBytes = GetCrossRigidSharedAtlasBytesPerBlock(
+                        channel.Type,
+                        keepAlpha);
+                    var channelBytes = CalculateBcnMipChainBytes(
                         width,
                         height,
-                        GetCrossRigidSharedAtlasBytesPerBlock(
-                            channel.Type,
-                            keepAlpha));
+                        blockBytes);
+                    if (minimumScale != null)
+                    {
+                        // Report the scales so the caller can pick the chart
+                        // packing unit (first pass), or price the chart canvas
+                        // (second pass, canvasWidth > 0).
+                        minimumScale[0] = Math.Min(
+                            minimumScale[0],
+                            Math.Min(ratioWidth, ratioHeight));
+                        minimumScale[1] = Math.Max(minimumScale[1], ratioWidth);
+                        minimumScale[2] = Math.Max(minimumScale[2], ratioHeight);
+                    }
+
+                    if (canvasWidth > 0)
+                    {
+                        var exactWidth = canvasWidth * ratioWidth;
+                        var exactHeight = canvasHeight * ratioHeight;
+                        var chartWidth = (int)Math.Ceiling(exactWidth - 1e-6);
+                        var chartHeight = (int)Math.Ceiling(exactHeight - 1e-6);
+                        if (chartWidth >= 4 && chartHeight >= 4 &&
+                            chartWidth <= channelLimit &&
+                            chartHeight <= channelLimit &&
+                            chartWidth % 4 == 0 && chartHeight % 4 == 0 &&
+                            Math.Abs(exactWidth - chartWidth) < 1e-3 &&
+                            Math.Abs(exactHeight - chartHeight) < 1e-3)
+                        {
+                            channelBytes = Math.Min(
+                                channelBytes,
+                                CalculateBcnMipChainBytes(
+                                    chartWidth,
+                                    chartHeight,
+                                    blockBytes));
+                        }
+                    }
+
+                    total += channelBytes;
                 }
 
                 return total;
+            }
+
+            // Chart layout: the coverage-grid mask packer on the base-colour
+            // layout every channel shares. Falls back to the bounding-box page.
+            long chartBytes = -1;
+            var chartWidthResult = 0;
+            var chartHeightResult = 0;
+            if (primary.Fits &&
+                input.MipShift == 0 &&
+                input.GetCoverageGrid != null)
+            {
+                var scales = new[] { double.MaxValue, 0.0, 0.0 };
+                BytesWithChart(primary.Width, primary.Height, 0, 0, scales);
+                var canvas = TryPlanCrossRigidSharedAtlasChartPage(
+                    sized.Select(item => (
+                            item.Info!.Width,
+                            item.Info.Height,
+                            GetCrossRigidSharedAtlasChartGrid(
+                                input,
+                                item.Path,
+                                item.Info)))
+                        .ToArray(),
+                    scales[0],
+                    scales[1],
+                    scales[2],
+                    primary.Width,
+                    primary.Height);
+                if (canvas != null)
+                {
+                    chartWidthResult = canvas.Value.Width;
+                    chartHeightResult = canvas.Value.Height;
+                    chartBytes = BytesWithChart(
+                        primary.Width,
+                        primary.Height,
+                        canvas.Value.Width,
+                        canvas.Value.Height,
+                        null);
+                }
+                else
+                {
+                    chartBytes = Bytes(primary.Width, primary.Height);
+                }
             }
 
             var channelCount = AtlasChannels.Count(channel => infos.Any(info =>
@@ -390,7 +491,10 @@ namespace Editors.PackOptimizer.Core
                 primary.Fits ? Bytes(primary.Width, primary.Height) : 0,
                 full.Fits ? Bytes(full.Width, full.Height) : 0,
                 channelCount,
-                subBlockCrops);
+                subBlockCrops,
+                chartBytes,
+                chartWidthResult,
+                chartHeightResult);
         }
 
         // Size of a texture dimension at a lower source mip (ceil, at least 1).
@@ -399,7 +503,30 @@ namespace Editors.PackOptimizer.Core
 
         // ---- Pure cost model ----
 
-        internal static SharedAtlasCostResult ComputeCrossRigidSharedAtlasCost(
+        // The model's shared front half: eligibility, components, dry run,
+        // fit and the retirement closure (identical for every report basis).
+        internal sealed class SharedAtlasPrepared
+        {
+            public required SharedAtlasPayload[] AtlasPayloads { get; init; }
+            public required Dictionary<string, SharedAtlasMaterial> MaterialInfo { get; init; }
+            public required Dictionary<string, int> IneligibleByReason { get; init; }
+            public required Dictionary<string, double> LostByReason { get; init; }
+            public required double LostIneligible { get; init; }
+            public required List<SharedAtlasPayload> EligiblePayloads { get; init; }
+            public required List<string[]> Components { get; init; }
+            public required Dictionary<string, int> ComponentIndexByMaterial { get; init; }
+            public required SharedAtlasComponentCost[] Costs { get; init; }
+            public required int[][] PayloadComponents { get; init; }
+            public required double LostFit { get; init; }
+            public required List<int> Credited { get; init; }
+            public required int[] Selected { get; init; }
+            public required HashSet<string> SelectedMaterials { get; init; }
+            public required Dictionary<string, HashSet<int>> RetireNeeds { get; init; }
+            public required int KeptVanilla { get; init; }
+            public required int KeptExternal { get; init; }
+        }
+
+        internal static SharedAtlasPrepared PrepareCrossRigidSharedAtlas(
             SharedAtlasCostInput input)
         {
             var atlasPayloads = input.Payloads
@@ -483,7 +610,6 @@ namespace Editors.PackOptimizer.Core
                 .Distinct()
                 .OrderBy(index => index)
                 .ToArray();
-            var selectedSet = selected.ToHashSet();
             var selectedMaterials = new HashSet<string>(
                 selected.SelectMany(index => components[index]),
                 StringComparer.OrdinalIgnoreCase);
@@ -525,6 +651,50 @@ namespace Editors.PackOptimizer.Core
                         componentIndexByMaterial[referrer.Material])
                     .ToHashSet();
             }
+
+
+            return new SharedAtlasPrepared
+            {
+                AtlasPayloads = atlasPayloads,
+                MaterialInfo = materialInfo,
+                IneligibleByReason = ineligibleByReason,
+                LostByReason = lostByReason,
+                LostIneligible = lostIneligible,
+                EligiblePayloads = eligiblePayloads,
+                Components = components,
+                ComponentIndexByMaterial = componentIndexByMaterial,
+                Costs = costs,
+                PayloadComponents = payloadComponents,
+                LostFit = lostFit,
+                Credited = credited,
+                Selected = selected,
+                SelectedMaterials = selectedMaterials,
+                RetireNeeds = retireNeeds,
+                KeptVanilla = keptVanilla,
+                KeptExternal = keptExternal,
+            };
+        }
+
+        internal static SharedAtlasCostResult ComputeCrossRigidSharedAtlasCost(
+            SharedAtlasCostInput input)
+        {
+            var prepared = PrepareCrossRigidSharedAtlas(input);
+            var atlasPayloads = prepared.AtlasPayloads;
+            var materialInfo = prepared.MaterialInfo;
+            var ineligibleByReason = prepared.IneligibleByReason;
+            var lostByReason = prepared.LostByReason;
+            var lostIneligible = prepared.LostIneligible;
+            var eligiblePayloads = prepared.EligiblePayloads;
+            var components = prepared.Components;
+            var costs = prepared.Costs;
+            var payloadComponents = prepared.PayloadComponents;
+            var lostFit = prepared.LostFit;
+            var credited = prepared.Credited;
+            var selected = prepared.Selected;
+            var selectedMaterials = prepared.SelectedMaterials;
+            var retireNeeds = prepared.RetireNeeds;
+            var keptVanilla = prepared.KeptVanilla;
+            var keptExternal = prepared.KeptExternal;
 
             long TextureBytes(string texture)
                 => input.GetTexture(texture)?.Bytes ?? 0;
@@ -748,6 +918,10 @@ namespace Editors.PackOptimizer.Core
                 TextureReferrers { get; } = new(StringComparer.OrdinalIgnoreCase);
             public HashSet<string> BlockedTextures { get; } =
                 new(StringComparer.OrdinalIgnoreCase);
+            // Scenario accounting: the blockers that are not already consumers
+            // in the gate's reference index (embedded rigid materials are).
+            public HashSet<string> NonEmbeddedBlockedTextures { get; } =
+                new(StringComparer.OrdinalIgnoreCase);
             public bool EmbeddedReferencesKnown { get; set; }
             public List<SharedAtlasRepackTexture>? RepackTextures { get; set; }
             public Dictionary<string, SharedAtlasMaterial> Materials { get; } =
@@ -756,6 +930,8 @@ namespace Editors.PackOptimizer.Core
             // plus the UV0 tiling reason when coverage is known).
             public Dictionary<string, SharedAtlasMaterial> FarMaterials { get; } =
                 new(StringComparer.OrdinalIgnoreCase);
+            // Scenario accounting (IdealMergeScenarioCost), built on first use.
+            public CrossRigidSharedAtlasScenarioContext? ScenarioContext { get; set; }
         }
 
         private static CrossRigidSharedAtlasIndex
@@ -869,13 +1045,18 @@ namespace Editors.PackOptimizer.Core
                 }
 
                 index.BlockedTextures.UnionWith(coverage.OwnedRemovalBlockers);
+                index.NonEmbeddedBlockedTextures.UnionWith(
+                    coverage.OwnedRemovalBlockers);
                 index.RepackTextures = [];
                 foreach (var entry in coverage.Entries.Values
                              .OrderBy(entry => entry.Path,
                                  StringComparer.OrdinalIgnoreCase))
                 {
                     if (entry.NonMaterialReference != null)
+                    {
                         index.BlockedTextures.Add(Normalize(entry.Path));
+                        index.NonEmbeddedBlockedTextures.Add(Normalize(entry.Path));
+                    }
                     if (!entry.IsOwned ||
                         !entry.IsRepackable ||
                         entry.BytesSaved <= 0)
@@ -1031,7 +1212,8 @@ namespace Editors.PackOptimizer.Core
             BatchState state,
             IReadOnlyList<CrossRigidIdealMergePayload> acceptedPayloads,
             bool farMode = false,
-            int mipShift = 0)
+            int mipShift = 0,
+            bool withCharts = false)
         {
             var index = GetCrossRigidSharedAtlasIndex(state);
             var coverage = state.VanillaTextureCoverage;
@@ -1052,7 +1234,8 @@ namespace Editors.PackOptimizer.Core
                             payload.Key,
                             payload.Saving,
                             payload.GeometryBytes,
-                            payload.QualifyingMaterialGroups))
+                            payload.QualifyingMaterialGroups,
+                            payload.ConfigurationMass))
                     .ToArray(),
                 material =>
                 {
@@ -1129,7 +1312,16 @@ namespace Editors.PackOptimizer.Core
                     : Array.Empty<string>(),
                 index.RepackTextures,
                 mipShift,
-                farMode);
+                farMode,
+                withCharts && !farMode
+                    ? texture => coverage != null &&
+                                 coverage.Entries.TryGetValue(texture, out var entry) &&
+                                 entry.Finalized &&
+                                 !entry.Tiled &&
+                                 entry.AssessedParts != 0
+                        ? entry.Coverage
+                        : null
+                    : null);
         }
 
         // ---- Report lines ----
