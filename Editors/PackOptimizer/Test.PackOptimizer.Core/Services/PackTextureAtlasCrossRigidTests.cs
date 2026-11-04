@@ -20967,6 +20967,8 @@ oatlas_{index}.wsmodel",
             [55] = "16AFD48B29182B062A5395A8C9533AB89D5C5CD76D4E463392A3B16202ADEC9B",
             // 56: any unresolved t_xml_mask (not only test_mask.dds) is treated as "no mask" by the atlas stage, the cross-rigid counterfactual and the shared repack (a repack part whose mask is missing in only some variants is no longer blocked); the packs measured (Albion, TEB) have none of the repack case, and the pinned stages contain no unresolved mask, so the hash is unchanged.
             [56] = "16AFD48B29182B062A5395A8C9533AB89D5C5CD76D4E463392A3B16202ADEC9B",
+            // 57: t_xml_distortion / t_xml_distortion_noise no longer block rotated packing on the compiled-shader-verified shaders (plus direction slots the shader never binds); the pinned stages hold no such material, so the hash is unchanged.
+            [57] = "16AFD48B29182B062A5395A8C9533AB89D5C5CD76D4E463392A3B16202ADEC9B",
         };
 
         private static string ComputeOutputGoldenHash()

@@ -118,8 +118,7 @@ namespace Editors.PackOptimizer.Core
                     }
 
                     var slot = GetTextureSlot(node);
-                    if (IsSharedRepackDirectionSlot(slot) ||
-                        slot.Contains("dissolve", StringComparison.OrdinalIgnoreCase))
+                    if (IsSharedRepackRotationBlockingSlot(shader, slot))
                     {
                         return $"{UnitAtlasBlockDirection}: {slot.ToLowerInvariant()}";
                     }

@@ -763,7 +763,8 @@ def vertex_proofs_for_family(family, paths, metadata, mode):
             return None, entrypoint
         return linked, entrypoint
 
-    anchor_slots = {MASK1} if mode == 'random' else {FLOW_MAP, FLOW_GUID}
+    anchor_slots = (set(v.ATLAS_SLOTS) if mode == 'distortion' else
+                    {MASK1} if mode == 'random' else {FLOW_MAP, FLOW_GUID})
     main_uv_sources = set()
     main_anchors = 0
     main_vs, main_ep = linked_vertex_paths('ps_main_gbuffer')

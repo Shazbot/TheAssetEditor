@@ -73,6 +73,63 @@ namespace Test.PackOptimizer.Core
             });
         }
 
+        [Test]
+        public void RotationBlock_DistortionHazeSlotsOnlyAllowedForVerifiedShaders_OtherDirectionSlotsStayBlocked()
+        {
+            const string Distortion = "t_xml_distortion";
+            const string Noise = "t_xml_distortion_noise";
+            string? Block(XmlDocument document)
+                => PackTextureAtlasBatchService.GetCrossRigidSharedAtlasRotationBlock(
+                    document,
+                    document.SelectSingleNode("/material/shader")!.InnerText);
+
+            Assert.Multiple(() =>
+            {
+                // Verified haze pass: both slots allowed.
+                Assert.That(
+                    Block(Material("shaders/weighted4_character.xml.shader", [Base, Distortion, Noise])),
+                    Is.Null);
+                Assert.That(
+                    Block(Material("shaders\\Weighted4_Character.xml.shader", [Base, Distortion, Noise])),
+                    Is.Null);
+                // Binds the slots but is not in the verified list: blocked as before.
+                Assert.That(
+                    Block(Material("shaders/weighted4_character_ethereal.xml.shader", [Base, Distortion, Noise])),
+                    Does.StartWith(PackTextureAtlasBatchService.UnitAtlasBlockDirection));
+                // The emissive distortion is a vector field: still blocked on a verified shader.
+                Assert.That(
+                    Block(Material(
+                        "shaders/weighted4_character_emissive.xml.shader",
+                        [Base, Distortion, "t_xml_emissive_distortion"])),
+                    Does.StartWith(PackTextureAtlasBatchService.UnitAtlasBlockDirection));
+                // Dissolve slots stay blocked even on a verified shader.
+                Assert.That(
+                    Block(Material("shaders/weighted4_character.xml.shader", [Base, Distortion, "t_xml_dissolve_map"])),
+                    Does.StartWith(PackTextureAtlasBatchService.UnitAtlasBlockDirection));
+                // A direction slot the shader never binds is dead data and does not block ...
+                Assert.That(
+                    Block(Material("shaders/weighted4_default.xml.shader", [Base, "t_xml_flow_map"])),
+                    Is.Null);
+                // (weighted4_default does not bind the distortion slots either, so they are dead data there too.)
+                Assert.That(
+                    Block(Material("shaders/weighted4_default.xml.shader", [Base, Distortion])),
+                    Is.Null);
+                Assert.That(
+                    PackTextureAtlasBatchService.IsSharedRepackRotationBlockingSlot(
+                        "shaders/not_in_the_table.xml.shader", Distortion),
+                    Is.True);
+                Assert.That(
+                    PackTextureAtlasBatchService.IsSharedRepackRotationBlockingSlot(
+                        "shaders/weighted4_character.xml.shader", "t_xml_flow_map"),
+                    Is.False,
+                    "an unbound t_xml_ slot is dead data");
+                Assert.That(
+                    PackTextureAtlasBatchService.IsSharedRepackRotationBlockingSlot(
+                        "shaders/weighted4_character_emissive.xml.shader", "t_xml_emissive_distortion"),
+                    Is.True);
+            });
+        }
+
         private static (PackTextureAtlasBatchService.SharedAtlasCostInput Input, string[] Materials)
             Fixture(
                 int width,
