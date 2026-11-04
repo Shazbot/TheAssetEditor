@@ -3933,11 +3933,40 @@ namespace Editors.PackOptimizer.Core
         // Part analysis.
         // ---------------------------------------------------------------------------
 
-        // Pass-through slots, and the unresolved mask sentinel the atlas stage also treats as
-        // absent: never part of a set, left as authored in the generated material.
-        private static bool IsSharedRepackIgnoredTexture(string slot, string texture)
-            => SharedRepackPassThroughSlots.Contains(slot, StringComparer.OrdinalIgnoreCase) ||
-               IsIgnorableUnresolvedAtlasTexture(slot, texture);
+        // Pass-through slots: never part of a set, left as authored in the generated material.
+        private static bool IsSharedRepackPassThroughSlot(string slot)
+            => SharedRepackPassThroughSlots.Contains(slot, StringComparer.OrdinalIgnoreCase);
+
+        // Pass-through slots, and the unresolved mask the atlas stage also treats as absent (the game
+        // renders it as no mask): never part of a set, left as authored in the generated material.
+        // An unresolved mask is any t_xml_mask the coverage analysis confirms missing from every
+        // provider (a mask that resolves, or one only an enabled consumer provides, is never ignored),
+        // or the test_mask.dds sentinel, which is ignored whether or not coverage has an entry for it.
+        private static bool IsSharedRepackIgnoredTexture(
+            VanillaTextureCoverageResult coverage,
+            string slot,
+            string texture)
+            => IsSharedRepackPassThroughSlot(slot) ||
+               IsSharedRepackUnresolvedMask(coverage, slot, texture);
+
+        private static bool IsSharedRepackUnresolvedMask(
+            VanillaTextureCoverageResult coverage,
+            string slot,
+            string texture)
+        {
+            if (!IsUnresolvedMaskReference(slot, texture))
+                return false;
+
+            var normalized = Normalize(texture);
+            if (normalized.Equals("test_mask.dds", StringComparison.OrdinalIgnoreCase) ||
+                normalized.EndsWith(@"\test_mask.dds", StringComparison.OrdinalIgnoreCase))
+            {
+                return !coverage.Entries.TryGetValue(normalized, out var testEntry) ||
+                       testEntry.HeaderOutcome.Outcome == TextureHeaderOutcomeKind.Missing;
+            }
+
+            return IsConfirmedMissingSecondaryTexture(coverage, slot, normalized);
+        }
 
         private static bool TryGetSharedRepackEmbeddedSlot(TextureType textureType, out string slot)
         {
@@ -4095,8 +4124,12 @@ namespace Editors.PackOptimizer.Core
         // The same, plus a t_xml_ slot the material's shader never binds (see IsSlotUnreadByShader).
         // A verified building-worldspace glow stays as authored, as does a verified dissolve detail
         // whose scale parameter is divided instead.
-        private static bool IsSharedRepackIgnoredTexture(VanillaCoverageMaterial info, string slot, string texture)
-            => IsSharedRepackIgnoredTexture(slot, texture) || IsSlotUnreadByShader(info.Shader, slot) ||
+        private static bool IsSharedRepackIgnoredTexture(
+            VanillaTextureCoverageResult coverage,
+            VanillaCoverageMaterial info,
+            string slot,
+            string texture)
+            => IsSharedRepackIgnoredTexture(coverage, slot, texture) || IsSlotUnreadByShader(info.Shader, slot) ||
                (slot.Equals(SharedRepackEmissiveTextureSlot, StringComparison.OrdinalIgnoreCase) &&
                 GetSharedRepackEmissiveMode(info) == SharedRepackEmissiveMode.BuildingWorldspaceUv) ||
                (slot.Equals(SharedRepackDissolveDetailSlot, StringComparison.OrdinalIgnoreCase) &&
@@ -4635,7 +4668,7 @@ namespace Editors.PackOptimizer.Core
 
                 foreach (var (unreadSlot, _) in info.Textures)
                 {
-                    if (!IsSharedRepackIgnoredTexture(unreadSlot, string.Empty) &&
+                    if (!IsSharedRepackPassThroughSlot(unreadSlot) &&
                         IsSlotUnreadByShader(info.Shader, unreadSlot))
                     {
                         part.UnreadSlots.Add((material, unreadSlot.ToLowerInvariant()));
@@ -4670,7 +4703,7 @@ namespace Editors.PackOptimizer.Core
                 var hasDistortion = info.Textures.Any(item =>
                     emissiveMode == SharedRepackEmissiveMode.DistortionUv &&
                     item.Slot.Equals(SharedRepackEmissiveDistortionSlot, StringComparison.OrdinalIgnoreCase) &&
-                    !IsSharedRepackIgnoredTexture(info, item.Slot, item.Texture));
+                    !IsSharedRepackIgnoredTexture(coverage, info, item.Slot, item.Texture));
                 var dissolveReason = GetSharedRepackDissolveReason(info);
                 var flowReason = GetSharedRepackFlowReason(info);
                 if (IsSharedRepackFlowShader(info.Shader))
@@ -4682,7 +4715,7 @@ namespace Editors.PackOptimizer.Core
                 }
                 foreach (var (slot, texture) in info.Textures)
                 {
-                    if (IsSharedRepackIgnoredTexture(info, slot, texture))
+                    if (IsSharedRepackIgnoredTexture(coverage, info, slot, texture))
                         continue;
 
                     var isDistortion = slot.Equals(SharedRepackEmissiveDistortionSlot, StringComparison.OrdinalIgnoreCase);
@@ -4854,7 +4887,7 @@ namespace Editors.PackOptimizer.Core
                         part.EmbeddedTextures[texture.TexureType] = texturePath;
                         if (TryGetSharedRepackEmbeddedSlot(texture.TexureType, out var slot))
                         {
-                            if (IsSharedRepackIgnoredTexture(slot, texturePath))
+                            if (IsSharedRepackIgnoredTexture(coverage, slot, texturePath))
                                 continue;
 
                             if (!IsConfirmedMissingSecondaryTexture(coverage, slot, texturePath))

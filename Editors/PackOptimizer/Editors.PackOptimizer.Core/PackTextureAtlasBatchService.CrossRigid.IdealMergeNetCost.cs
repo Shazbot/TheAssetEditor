@@ -1090,7 +1090,7 @@ namespace Editors.PackOptimizer.Core
         // The checks of TryCreateCandidate that need neither geometry nor
         // texture decoding, in its order: emissive shader / slot, conflicting
         // duplicate slot, base colour present and resolvable, secondary
-        // textures resolvable (unless the ignorable test_mask sentinel).
+        // textures resolvable (unless an unresolved t_xml_mask, which the atlas stage ignores).
         // Not replicated: uniform-constant channel detection (needs a pixel
         // read; constant channels are costed as real textures), UV0 island
         // preparation, Faction3 mask canonicalisation, consumer-pack blocks.
@@ -1156,7 +1156,7 @@ namespace Editors.PackOptimizer.Core
                 {
                     if (isBase)
                         return Ineligible(SharedAtlasReasonBaseUnresolved);
-                    if (IsIgnorableUnresolvedAtlasTexture(channel.Slot, path))
+                    if (IsIgnorableUnresolvedAtlasTexture(state, channel.Slot, path))
                         continue;
                     return Ineligible(SharedAtlasReasonSecondaryMissing);
                 }

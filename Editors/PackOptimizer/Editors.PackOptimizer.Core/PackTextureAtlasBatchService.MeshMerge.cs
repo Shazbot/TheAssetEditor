@@ -1003,7 +1003,7 @@ namespace Editors.PackOptimizer.Core
                     if (channel.Slot.Equals(
                             "t_xml_mask",
                             StringComparison.OrdinalIgnoreCase) &&
-                        IsIgnorableUnresolvedAtlasTexture(channel.Slot, path))
+                        IsIgnorableUnresolvedAtlasTexture(state, channel.Slot, path))
                     {
                         continue;
                     }
@@ -1109,10 +1109,9 @@ namespace Editors.PackOptimizer.Core
         {
             var normalized = Normalize(path);
             if (normalized.Length != 0 &&
-                IsIgnorableUnresolvedAtlasTexture(slot, normalized) &&
-                FindForReadStatic(state, normalized) == null)
+                IsIgnorableUnresolvedAtlasTexture(state, slot, normalized))
             {
-                // This matches candidate discovery and ProcessBatch: unresolved test_mask
+                // This matches candidate discovery and ProcessBatch: unresolved t_xml_mask
                 // is an absent channel, not a texture source that needs to be atlas-packed.
                 return string.Empty;
             }

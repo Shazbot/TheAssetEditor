@@ -9549,7 +9549,7 @@ oatlas_{index}.wsmodel",
         }
 
         [Test]
-        public void SharedRepack_MixedMissingAndPresentSecondaryVariantsStayBlocked()
+        public void SharedRepack_MixedMissingAndPresentMaskVariants_MissingMaskIsIgnoredLikeTestMask()
         {
             var world = BuildVariantSrWorld();
             const string missing = "textures\\missing_variant_mask.dds";
@@ -9568,11 +9568,20 @@ oatlas_{index}.wsmodel",
 
             var result = world.Run(minimumSaving: 1, minimumGroupSaving: 1);
 
+            // An unresolved mask is "no mask" in the game, whatever its name: like test_mask.dds it
+            // is not part of the set, so the part is not blocked by the variant that has a real mask.
+            Assert.That(Get<int>(result, "Built"), Is.EqualTo(1), SrSkips(result) + SrPartDropReasons(result));
             Assert.That(
                 SrPartDropReasons(result),
-                Does.Contain("the secondary slot t_xml_mask is confirmed missing in only some active material variants")
-                    .And.Contain(missing)
-                    .And.Contain(present));
+                Does.Not.Contain("confirmed missing in only some active material variants"));
+            var missingPath = SrWsMaterial(world.State, SrWs, 0, 0);
+            var missingXml = Encoding.UTF8.GetString(world.Fixture.Output[missingPath]);
+            Assert.That(
+                SrSlotNode(missingXml, SrMask).SelectSingleNode("source")!.InnerText.Trim(),
+                Is.EqualTo(missing),
+                "The variant with the unresolved mask keeps its authored path.");
+            Assert.That(world.Fixture.Output.ContainsKey(missing), Is.False);
+            Assert.That(SrValidate(world), Is.Empty);
         }
 
         [Test]
@@ -20956,6 +20965,8 @@ oatlas_{index}.wsmodel",
             [54] = "16AFD48B29182B062A5395A8C9533AB89D5C5CD76D4E463392A3B16202ADEC9B",
             // 55: atlases-on only: default AtlasRepackChargeScale 0.9 -> 0.75 (more merged parts for a little repack saving); the pinned stages run without atlases, so the hash is unchanged.
             [55] = "16AFD48B29182B062A5395A8C9533AB89D5C5CD76D4E463392A3B16202ADEC9B",
+            // 56: any unresolved t_xml_mask (not only test_mask.dds) is treated as "no mask" by the atlas stage, the cross-rigid counterfactual and the shared repack (a repack part whose mask is missing in only some variants is no longer blocked); the packs measured (Albion, TEB) have none of the repack case, and the pinned stages contain no unresolved mask, so the hash is unchanged.
+            [56] = "16AFD48B29182B062A5395A8C9533AB89D5C5CD76D4E463392A3B16202ADEC9B",
         };
 
         private static string ComputeOutputGoldenHash()

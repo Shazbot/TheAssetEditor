@@ -1240,17 +1240,27 @@ namespace Editors.PackOptimizer.Core
         private static bool IsTexturePlaceholder(string? path)
             => Normalize(path).Equals("mask_path", StringComparison.OrdinalIgnoreCase);
 
-        private static bool IsIgnorableUnresolvedAtlasTexture(
-            string slot,
-            string? path)
+        // A t_xml_mask reference the atlas stage treats as "no mask": the slot names a file (not blank,
+        // not the mask_path placeholder) that nothing provides. The material renders with no mask in
+        // the game already (an authoring leftover such as test_mask.dds or a renamed/moved mask), so
+        // the atlas drops the slot instead of refusing the mesh. This is only the slot-level half:
+        // the caller must have established that the path does NOT resolve, or use the state overload.
+        // A resolved mask is never ignorable.
+        private static bool IsUnresolvedMaskReference(string slot, string? path)
         {
             if (!slot.Equals("t_xml_mask", StringComparison.OrdinalIgnoreCase))
                 return false;
 
             var normalized = Normalize(path);
-            return normalized.Equals("test_mask.dds", StringComparison.OrdinalIgnoreCase) ||
-                   normalized.EndsWith(@"\test_mask.dds", StringComparison.OrdinalIgnoreCase);
+            return normalized.Length != 0 && !IsTexturePlaceholder(normalized);
         }
+
+        private static bool IsIgnorableUnresolvedAtlasTexture(
+            BatchState state,
+            string slot,
+            string? path)
+            => IsUnresolvedMaskReference(slot, path) &&
+               FindForReadStatic(state, path!) == null;
 
         private static bool IsKnownConstantTexturePath(string? path)
             => KnownConstantTexturePaths.Contains(Normalize(path));

@@ -956,9 +956,9 @@ namespace Editors.PackOptimizer.Core
                     clonedMaterial,
                     "t_xml_mask");
                 if (IsIgnorableUnresolvedAtlasTexture(
+                        state,
                         "t_xml_mask",
-                        unresolvedMaskPath) &&
-                    FindForRead(state, unresolvedMaskPath) == null)
+                        unresolvedMaskPath))
                 {
                     RemoveTextureSlot(clonedMaterial, "t_xml_mask");
                 }
@@ -1819,7 +1819,10 @@ namespace Editors.PackOptimizer.Core
                 return false;
             }
 
-            return IsIgnorableUnresolvedAtlasTexture(
+            // Candidate discovery registers every non-blank, non-placeholder channel as resolved,
+            // constant or missing, except an unresolved mask it ignored; so a mask that is none of
+            // the above is exactly the ignored one, and the state lookup is not needed here.
+            return IsUnresolvedMaskReference(
                 slot,
                 GetTexturePath(candidate.MaterialDocument, slot));
         }

@@ -555,7 +555,7 @@ namespace Editors.PackOptimizer.Core
 
                     if (FindForRead(state, texturePath) == null)
                     {
-                        if (IsIgnorableUnresolvedAtlasTexture(channel.Slot, texturePath))
+                        if (IsIgnorableUnresolvedAtlasTexture(state, channel.Slot, texturePath))
                             continue;
 
                         result.Add(new MissingTextureDependency(
@@ -1919,8 +1919,7 @@ namespace Editors.PackOptimizer.Core
                 var maskPath = GetTexturePath(materialDoc, "t_xml_mask");
                 var maskIsAbsent = string.IsNullOrWhiteSpace(maskPath) ||
                     IsTexturePlaceholder(maskPath) ||
-                    (IsIgnorableUnresolvedAtlasTexture("t_xml_mask", maskPath) &&
-                     FindForRead(state, maskPath) == null);
+                    IsIgnorableUnresolvedAtlasTexture(state, "t_xml_mask", maskPath);
                 if (maskIsAbsent)
                 {
                     EnsureTexturePath(
@@ -1990,7 +1989,7 @@ namespace Editors.PackOptimizer.Core
                         return null;
                     }
 
-                    if (IsIgnorableUnresolvedAtlasTexture(channel.Slot, path))
+                    if (IsIgnorableUnresolvedAtlasTexture(state, channel.Slot, path))
                         continue;
 
                     var missing = new MissingTextureDependency(

@@ -2241,8 +2241,17 @@ namespace Test.PackOptimizer.Core
         }
 
 
-        private static bool IsIgnorableUnresolvedTexture(string slot, string path)
+        private static bool IsIgnorableUnresolvedTexture(
+            string slot,
+            string path,
+            params string[] resolvedPaths)
         {
+            var source = CreateTraversalContainer(
+                isCaPackFile: false,
+                resolvedPaths.ToDictionary(
+                    resolved => resolved,
+                    resolved => PackFile.CreateFromASCII(resolved, "x")));
+            var state = CreateTraversalBatchState(source.Object, []);
             var assembly = Assembly.Load("Editors.PackOptimizer.Core");
             var serviceType = assembly.GetType(
                 "Editors.PackOptimizer.Core.PackTextureAtlasBatchService",
@@ -2253,7 +2262,7 @@ namespace Test.PackOptimizer.Core
                 ?? throw new InvalidOperationException(
                     "PackTextureAtlasBatchService.IsIgnorableUnresolvedAtlasTexture was not found.");
 
-            return (bool)(method.Invoke(null, [slot, path])
+            return (bool)(method.Invoke(null, [state, slot, path])
                 ?? throw new InvalidOperationException(
                     "IsIgnorableUnresolvedAtlasTexture returned null."));
         }
@@ -4068,7 +4077,14 @@ namespace Test.PackOptimizer.Core
         [TestCase("t_xml_mask", "test_mask.dds", true)]
         [TestCase("t_xml_mask", @"variantmeshes\foo\tex\test_mask.dds", true)]
         [TestCase("T_XML_MASK", @"variantmeshes/foo/tex/TEST_MASK.DDS", true)]
-        [TestCase("t_xml_mask", @"variantmeshes\foo\tex\real_mask.dds", false)]
+        // Any unresolved mask is ignored, not only test_mask.dds.
+        [TestCase("t_xml_mask", @"variantmeshes\foo\tex\real_mask.dds", true)]
+        [TestCase("t_xml_mask", @"variantmeshes\wh_variantmodels\ce1\bst\bst_centigor\tex\alb_sons_of_ghorros_accessories_01_mask.dds", true)]
+        // A blank path or the mask_path placeholder is not an unresolved reference.
+        [TestCase("t_xml_mask", "", false)]
+        [TestCase("t_xml_mask", "mask_path", false)]
+        [TestCase("t_xml_normal", @"variantmeshes\foo\tex\missing_normal.dds", false)]
+        [TestCase("t_xml_base_colour", @"variantmeshes\foo\tex\missing_base.dds", false)]
         [TestCase("t_xml_material_map", "test_mask.dds", false)]
         [TestCase("t_xml_base_colour", "test_mask.dds", false)]
         public void UnresolvedTestMask_IsOnlyIgnoredForMaskSlot(
@@ -4196,6 +4212,43 @@ namespace Test.PackOptimizer.Core
             var method = serviceType.GetMethod(name, BindingFlags.NonPublic | BindingFlags.Static)
                 ?? throw new InvalidOperationException(name + " was not found.");
             return method.Invoke(null, arguments);
+        }
+
+        [TestCase(@"variantmeshes\foo\tex\real_mask.dds")]
+        [TestCase(@"variantmeshes\foo\tex\test_mask.dds")]
+        public void ResolvedMask_IsNeverIgnored(string path)
+        {
+            Assert.That(
+                IsIgnorableUnresolvedTexture("t_xml_mask", path, path),
+                Is.False,
+                "A mask the pack (or a provider) supplies is a real texture source.");
+        }
+
+        [Test]
+        public void IgnoredMask_RemovesTheMaskSlotAndKeepsTheOtherTextures()
+        {
+            const string maskPath = @"variantmeshes\foo\tex\missing_mask.dds";
+            var material = new XmlDocument();
+            material.LoadXml(
+                "<material><textures>" +
+                "<texture><slot>t_xml_base_colour</slot><source>base.dds</source></texture>" +
+                $"<texture><slot>t_xml_mask</slot><source>{maskPath}</source></texture>" +
+                "</textures></material>");
+
+            // The ProcessBatch rewrite: drop the slot only when it is ignorable.
+            if (IsIgnorableUnresolvedTexture("t_xml_mask", maskPath))
+                RemoveTextureSlot(material, "t_xml_mask");
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(
+                    material.SelectSingleNode("/material/textures/texture[slot='t_xml_mask']"),
+                    Is.Null);
+                Assert.That(
+                    material.SelectSingleNode(
+                        "/material/textures/texture[slot='t_xml_base_colour']/source")?.InnerText,
+                    Is.EqualTo("base.dds"));
+            });
         }
 
         [Test]
@@ -5362,7 +5415,7 @@ namespace Test.PackOptimizer.Core
         }
 
         [Test]
-        public void CounterfactualTextureDifference_IgnoresUnresolvedTestMaskPaths()
+        public void CounterfactualTextureDifference_IgnoresUnresolvedMaskPaths()
         {
             var source = new Mock<IPackFileContainer>();
             source.SetupGet(container => container.IsCaPackFile).Returns(false);
@@ -5392,6 +5445,43 @@ namespace Test.PackOptimizer.Core
                     "Unresolved test_mask is removed by the real atlas rewrite and must not " +
                     "create a counterfactual texture mismatch.");
             });
+        }
+
+        [TestCase(false, false)]
+        [TestCase(true, true)]
+        public void CounterfactualTextureDifference_MaskIgnoredOnlyWhenUnresolved(
+            bool masksResolve,
+            bool expectMaskDifference)
+        {
+            const string leftMask = "variantmeshes\\left\\a_mask.dds";
+            const string rightMask = "variantmeshes\\right\\b_mask.dds";
+            var files = new Dictionary<string, PackFile>();
+            if (masksResolve)
+            {
+                files[leftMask] = PackFile.CreateFromASCII(leftMask, "x");
+                files[rightMask] = PackFile.CreateFromASCII(rightMask, "x");
+            }
+
+            var source = CreateTraversalContainer(isCaPackFile: false, files);
+            var state = CreateTraversalBatchState(source.Object, []);
+            var left = CreateMaterialMergeDiagnosticSnapshot(
+                new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["t_xml_base_colour"] = "textures\\same.dds",
+                    ["t_xml_mask"] = leftMask,
+                });
+            var right = CreateMaterialMergeDiagnosticSnapshot(
+                new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["t_xml_base_colour"] = "textures\\same.dds",
+                    ["t_xml_mask"] = rightMask,
+                });
+
+            var differingSlots = GetDifferingMaterialTextureSlots(state, left, right);
+
+            Assert.That(
+                differingSlots.Contains("t_xml_mask"),
+                Is.EqualTo(expectMaskDifference));
         }
 
         [Test]
