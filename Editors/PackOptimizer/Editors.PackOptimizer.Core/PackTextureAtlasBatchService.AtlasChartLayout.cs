@@ -543,7 +543,8 @@ namespace Editors.PackOptimizer.Core
             int gw,
             int gh,
             int[] chartOfCell,
-            List<AtlasChartEntry> entries)
+            List<AtlasChartEntry> entries,
+            bool mergeBoxes = true)
         {
             Array.Fill(chartOfCell, -1);
             var boxes = FindSharedRepackComponents(grid, gw, gh, out var label);
@@ -564,7 +565,9 @@ namespace Editors.PackOptimizer.Core
 
             var live = boxes.ToArray();
             var roots = Enumerable.Range(0, boxes.Count).ToList();
-            var merged = true;
+            // mergeBoxes false (unit-atlas island estimate): every 8-connected
+            // component stays a piece of its own.
+            var merged = mergeBoxes;
             while (merged)
             {
                 merged = false;

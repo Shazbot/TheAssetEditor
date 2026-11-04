@@ -86,9 +86,70 @@ namespace Editors.PackOptimizer.Core
             if (unit > 256)
                 return null;
 
+            var entries = new List<AtlasChartEntry>();
+            var cellSets = BuildCrossRigidSharedAtlasChartCells(sources, unit);
+            for (var id = 0; id < cellSets.Count; id++)
+            {
+                AddAtlasChartEntries(
+                    id,
+                    cellSets[id].Cells,
+                    cellSets[id].Width,
+                    cellSets[id].Height,
+                    new int[cellSets[id].Cells.Length],
+                    entries);
+            }
+
+            if (entries.Count == 0)
+                return null;
+            var masks = entries.Select(entry => entry.Mask).ToList();
+            var limitWidth = (int)(Math.Floor(
+                PackAtlasMaxSize / maximumScaleX / unit) * unit);
+            var limitHeight = (int)(Math.Floor(
+                PackAtlasMaxSize / maximumScaleY / unit) * unit);
+            var canvasWidth = Math.Min(
+                RoundUpToMultiple(Math.Min(bboxWidth * 2, 8192), unit),
+                limitWidth);
+            var canvasHeight = Math.Min(
+                RoundUpToMultiple(Math.Min(bboxHeight * 2, 8192), unit),
+                limitHeight);
+            if (canvasWidth <= 0 ||
+                canvasHeight <= 0 ||
+                masks.Max(mask => mask.Width) * unit > canvasWidth ||
+                masks.Max(mask => mask.Height) * unit > canvasHeight)
+            {
+                return null;
+            }
+
+            if (!SharedRepackMaskPacker.TryPackMinimumTrimmedCanvas(
+                    masks,
+                    unit,
+                    canvasWidth,
+                    canvasHeight,
+                    (right, bottom) => (right, bottom),
+                    AtlasChartTrimmedWidths,
+                    (long)bboxWidth * bboxHeight,
+                    new SharedRepackSimBudget(AtlasChartPackBudget),
+                    out var trimmedWidth,
+                    out var trimmedHeight,
+                    out _))
+            {
+                return null;
+            }
+
+            return (trimmedWidth, trimmedHeight);
+        }
+
+        // The touched cells (unit layout pixels per cell) of each source from
+        // its 256x256 UV0 coverage grid; a source without a grid is one filled
+        // chart.
+        private static List<(bool[] Cells, int Width, int Height)>
+            BuildCrossRigidSharedAtlasChartCells(
+                IReadOnlyList<(int Width, int Height, ulong[]? Grid)> sources,
+                int unit)
+        {
             const int size = SharedAtlasCoverageGridSize;
             const int words = size / 64;
-            var entries = new List<AtlasChartEntry>();
+            var result = new List<(bool[] Cells, int Width, int Height)>();
             for (var id = 0; id < sources.Count; id++)
             {
                 var (width, height, grid) = sources[id];
@@ -162,53 +223,11 @@ namespace Editors.PackOptimizer.Core
                     }
                 }
 
-                AddAtlasChartEntries(
-                    id,
-                    cells,
-                    cellsWidth,
-                    cellsHeight,
-                    new int[cells.Length],
-                    entries);
+                result.Add((cells, cellsWidth, cellsHeight));
             }
 
-            if (entries.Count == 0)
-                return null;
-            var masks = entries.Select(entry => entry.Mask).ToList();
-            var limitWidth = (int)(Math.Floor(
-                PackAtlasMaxSize / maximumScaleX / unit) * unit);
-            var limitHeight = (int)(Math.Floor(
-                PackAtlasMaxSize / maximumScaleY / unit) * unit);
-            var canvasWidth = Math.Min(
-                RoundUpToMultiple(Math.Min(bboxWidth * 2, 8192), unit),
-                limitWidth);
-            var canvasHeight = Math.Min(
-                RoundUpToMultiple(Math.Min(bboxHeight * 2, 8192), unit),
-                limitHeight);
-            if (canvasWidth <= 0 ||
-                canvasHeight <= 0 ||
-                masks.Max(mask => mask.Width) * unit > canvasWidth ||
-                masks.Max(mask => mask.Height) * unit > canvasHeight)
-            {
-                return null;
-            }
 
-            if (!SharedRepackMaskPacker.TryPackMinimumTrimmedCanvas(
-                    masks,
-                    unit,
-                    canvasWidth,
-                    canvasHeight,
-                    (right, bottom) => (right, bottom),
-                    AtlasChartTrimmedWidths,
-                    (long)bboxWidth * bboxHeight,
-                    new SharedRepackSimBudget(AtlasChartPackBudget),
-                    out var trimmedWidth,
-                    out var trimmedHeight,
-                    out _))
-            {
-                return null;
-            }
-
-            return (trimmedWidth, trimmedHeight);
+            return result;
         }
 
         // ---- Scenario types ----

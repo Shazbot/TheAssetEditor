@@ -71,7 +71,10 @@ namespace Editors.PackOptimizer.Core
             string Path,
             string? IneligibleReason,
             SharedAtlasChannelTexture[] Textures,
-            string[] KeepAlphaSlots);
+            string[] KeepAlphaSlots,
+            // Unit-atlas packing variants only: why charts of this material
+            // may not be packed rotated (null = they may).
+            string? RotationBlock = null);
 
         // CropFraction: area fraction of the measured UV0 bounding rectangles
         // (union over all parts), null when not measured.
@@ -118,7 +121,11 @@ namespace Editors.PackOptimizer.Core
             Func<string, ulong[]?>? GetCoverageGrid = null,
             // Unit-atlas estimate: precomputed cost of a component (null =
             // the dry run of CostCrossRigidSharedAtlasComponent).
-            Func<string[], SharedAtlasComponentCost>? CostComponent = null);
+            Func<string[], SharedAtlasComponentCost>? CostComponent = null,
+            // Unit-atlas packing variants: null = the existing bounding-box fit
+            // and chart bytes; else the page is the chart canvas of that variant.
+            UnitAtlasPacking? PackingMode = null,
+            UnitAtlasPackedCache? PackedCache = null);
 
         internal sealed record SharedAtlasComponentCost(
             string[] Materials,
@@ -133,7 +140,8 @@ namespace Editors.PackOptimizer.Core
             // Chart layout (coverage-grid mask packer); -1 = not computed.
             long AtlasBytesCharts = -1,
             int ChartCanvasWidth = 0,
-            int ChartCanvasHeight = 0)
+            int ChartCanvasHeight = 0,
+            UnitAtlasPackedCanvas? Packed = null)
         {
             public long ChartBytes => AtlasBytesCharts >= 0
                 ? AtlasBytesCharts
@@ -320,6 +328,17 @@ namespace Editors.PackOptimizer.Core
 
             var primary = Plan(true);
             var full = Plan(false);
+            if (input.PackingMode is { } packingMode)
+            {
+                return CostCrossRigidUnitAtlasPacked(
+                    materials,
+                    infos,
+                    sized.Select(item => (item.Path, item.Info!)).ToArray(),
+                    input,
+                    packingMode,
+                    primary,
+                    BytesWithChart);
+            }
 
             long Bytes(int pageWidth, int pageHeight)
                 => BytesWithChart(pageWidth, pageHeight, 0, 0, null);
@@ -1202,7 +1221,8 @@ namespace Editors.PackOptimizer.Core
                 materialPath,
                 null,
                 textures.ToArray(),
-                keepAlpha);
+                keepAlpha,
+                GetCrossRigidSharedAtlasRotationBlock(document, shader));
         }
 
         // Mesh-level rules (no source user, shared mesh part, gameplay

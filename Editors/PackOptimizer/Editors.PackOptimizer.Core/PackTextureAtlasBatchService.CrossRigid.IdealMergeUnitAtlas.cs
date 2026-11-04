@@ -669,6 +669,17 @@ namespace Editors.PackOptimizer.Core
                 }
             }
 
+            lines.AddRange(BuildCrossRigidUnitAtlasPackingLines(
+                units,
+                baseInput,
+                scenarioBase,
+                WsGeometry,
+                baselineTotal,
+                geometryBudgetBytes,
+                textureBudgetBytes,
+                Mib,
+                Pct,
+                Perf));
             return lines;
         }
 
