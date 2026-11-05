@@ -550,7 +550,10 @@ namespace Editors.PackOptimizer.Core
                     state.PhaseDurations["Asset checks"] = phaseStopwatch.Elapsed;
                     // Report-only: needs the rigids and exposure the LOD audit collected.
                     if (!crossRigidOnly)
+                    {
                         RunBoneWeightAudit(state, cancellationToken, progress, null, null);
+                        RunGpuWeighted2Estimate(state, cancellationToken);
+                    }
                 }
                 // Rebuilds the LODs AssetEditor's old decimator made. Runs here so every later stage
                 // (LOD-aware planning, merges, geometry optimisation, repack) sees the new LODs.
@@ -874,6 +877,9 @@ namespace Editors.PackOptimizer.Core
                         phaseStopwatch.Restart();
                         SwitchOpaqueAlphaShaders(state, cancellationToken, progress);
                         state.PhaseDurations["Switch opaque alpha shaders"] = phaseStopwatch.Elapsed;
+                        // Report-only (ReportDiagnostics): how many more materials a sampled-region test would switch.
+                        if (state.ReportDiagnostics)
+                            RunGpuOpaqueRegionEstimate(state, cancellationToken, progress);
                     }
 
                     // Last writer: lossless compaction of what is in the output now. Does

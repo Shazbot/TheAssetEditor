@@ -35,8 +35,18 @@ namespace Editors.PackOptimizer.Core
             int MinAlpha,
             bool Generated);
 
+        // A material the pass rejected only because some texel of its alpha texture is below the threshold
+        // (collected for the report-only GPU estimate B; never used by the pass itself).
+        private sealed record OpaqueAlphaCandidate(
+            string Path,
+            string OldShader,
+            string AlphaTexture,
+            int MinAlpha,
+            bool Generated);
+
         private sealed class OpaqueAlphaResult
         {
+            public List<OpaqueAlphaCandidate> NotOpaque { get; } = [];
             public int MaterialsScanned { get; set; }
             public int AlphaShaderMaterials { get; set; }
             public int TexturesMeasured { get; set; }
@@ -337,6 +347,8 @@ namespace Editors.PackOptimizer.Core
 
                 if (alpha.MinAlpha < AssetChecksOpaqueMinimumAlpha)
                 {
+                    if (state.ReportDiagnostics)
+                        result.NotOpaque.Add(new OpaqueAlphaCandidate(path, material.Shader, texture, alpha.MinAlpha, generated));
                     SkipOpaqueAlpha(result, "the alpha texture is not opaque (alpha below " + AssetChecksOpaqueMinimumAlpha + ")", path);
                     continue;
                 }

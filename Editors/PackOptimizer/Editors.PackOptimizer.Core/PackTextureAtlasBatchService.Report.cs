@@ -2628,6 +2628,7 @@ namespace Editors.PackOptimizer.Core
             AppendLodAuditSection(sb, state);
             AppendAssetChecksSection(sb, state);
             AppendBoneWeightAuditSection(sb, state);
+            AppendGpuWeighted2EstimateSection(sb, state);
             if (!state.CrossRigidOnly)
             {
                 AppendDeadFilesSection(sb, state);
@@ -2639,6 +2640,7 @@ namespace Editors.PackOptimizer.Core
                     sb.Append(state.AtlasAfterRepackEstimateReport);
                 AppendTextureCompactionSection(sb, state);
                 AppendOpaqueAlphaSection(sb, state);
+                AppendGpuOpaqueRegionSection(sb, state);
             }
             AppendXmlMinificationSection(sb, state);
 

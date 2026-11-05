@@ -1,6 +1,7 @@
 ﻿using System.Diagnostics;
 using System.Text;
 using Shared.GameFormats.RigidModel;
+using Shared.GameFormats.RigidModel.Vertex;
 
 namespace Editors.PackOptimizer.Core
 {
@@ -43,6 +44,14 @@ namespace Editors.PackOptimizer.Core
             bool Unreadable,
             List<string> Shaders)
         {
+            // GPU estimate A (weighted4 -> weighted2 by tail weight): filled for Cinematic meshes only.
+            // MaxTail is the largest effective 3rd+4th weight byte over the vertices (-1: not measured),
+            // TailVertices the vertices with a nonzero one; Size4 / Size2 the vertex byte sizes of the
+            // Cinematic and Weighted formats at the RMV version of the rigid (0: unknown).
+            public int MaxTail { get; init; } = -1;
+            public int TailVertices { get; init; }
+            public int Size4 { get; init; }
+            public int Size2 { get; init; }
             public bool Convertible => !Unreadable && Near == 0 && NeedsFour == 0;
             public bool NearOnly => !Unreadable && NeedsFour == 0 && Near > 0;
         }
@@ -66,6 +75,8 @@ namespace Editors.PackOptimizer.Core
             // Expected battle part instances per (rigid, LOD, part); null when not computable.
             public Dictionary<(string Rigid, int Lod, int Part), double>? Instances { get; set; }
             public string? InstancesNote { get; set; }
+            // Time spent measuring the tail weights for the GPU estimate A (inside the rigid loop).
+            public long TailTicks { get; set; }
         }
 
         // The class of one weighted4 vertex from its stored bytes.
@@ -186,7 +197,8 @@ namespace Editors.PackOptimizer.Core
                         for (var part = 0; part < rigid.ModelList[lod].Length; part++)
                         {
                             result.Meshes.Add(AuditBoneWeightMesh(
-                                state, checks, scoped.RigidPath, lod, part, rigid.ModelList[lod][part], components));
+                                state, checks, scoped.RigidPath, lod, part, rigid.ModelList[lod][part], components,
+                                rigid.Header.Version, result));
                         }
                     }
                 }
@@ -212,14 +224,32 @@ namespace Editors.PackOptimizer.Core
             int lod,
             int part,
             RmvModel model,
-            List<AssetCheckComponent> components)
+            List<AssetCheckComponent> components,
+            RmvVersionEnum rmvVersion,
+            BoneWeightAuditResult result)
         {
             var format = model.Material?.BinaryVertexFormat ?? VertexFormat.Unknown;
             var vertices = model.Mesh?.VertexList ?? [];
             int exact = 0, near = 0, needsFour = 0;
             var unreadable = false;
+            var maxTail = -1;
+            var tailVertices = 0;
+            var size4 = 0;
+            var size2 = 0;
             if (format == VertexFormat.Cinematic)
             {
+                var factory = VertexFactory.Create();
+                try
+                {
+                    size4 = (int)factory.GetVertexSize(VertexFormat.Cinematic, rmvVersion);
+                    size2 = (int)factory.GetVertexSize(VertexFormat.Weighted, rmvVersion);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    size4 = 0;
+                    size2 = 0;
+                }
+
                 foreach (var vertex in vertices)
                 {
                     if (vertex.BoneIndex is not { Length: >= 4 } || vertex.BoneWeight is not { Length: >= 4 })
@@ -231,6 +261,12 @@ namespace Editors.PackOptimizer.Core
                     var weights = new byte[4];
                     for (var slot = 0; slot < 4; slot++)
                         weights[slot] = (byte)Math.Clamp((int)Math.Round(vertex.BoneWeight[slot] * 255f), 0, 255);
+                    var tailStart = Stopwatch.GetTimestamp();
+                    var tail = GetWeighted4TailWeight(weights);
+                    maxTail = Math.Max(maxTail, tail);
+                    if (tail > 0)
+                        tailVertices++;
+                    result.TailTicks += Stopwatch.GetTimestamp() - tailStart;
                     switch (ClassifyBoneWeights(vertex.BoneIndex, weights))
                     {
                         case BoneWeightClass.Exact:
@@ -266,7 +302,13 @@ namespace Editors.PackOptimizer.Core
 
             return new BoneWeightAuditMesh(
                 rigidPath, lod, part, GetBoneWeightAuditFormat(format), vertices.Length,
-                exact, near, needsFour, unreadable, shaders.ToList());
+                exact, near, needsFour, unreadable, shaders.ToList())
+            {
+                MaxTail = maxTail,
+                TailVertices = tailVertices,
+                Size4 = size4,
+                Size2 = size2,
+            };
         }
 
         // Expected battle part instances, with the same weights the asset checks use (army

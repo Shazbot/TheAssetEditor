@@ -1099,6 +1099,8 @@ namespace Editors.PackOptimizer.Core
             public LodAuditResult? LodAudit { get; set; }
             public AssetChecksResult? AssetChecks { get; set; }
             public BoneWeightAuditResult? BoneWeightAudit { get; set; }
+            public Gpu4To2Result? GpuWeighted2Estimate { get; set; }
+            public GpuRegionResult? GpuOpaqueRegionEstimate { get; set; }
             // Cross-rigid-only mode never builds atlases, whatever BuildAtlases says.
             public bool TextureAtlasingActive => BuildAtlases && !CrossRigidOnly;
             public bool ExistingAtlasOutputDetected { get; set; }
