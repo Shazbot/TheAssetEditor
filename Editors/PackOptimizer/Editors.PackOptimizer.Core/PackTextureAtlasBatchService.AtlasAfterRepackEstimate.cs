@@ -292,6 +292,13 @@ namespace Editors.PackOptimizer.Core
                 nameof(BatchState.OutputBcnResidency),
             };
 
+        // Bench-only report estimate (atlas order "after-repack-estimate"); WHMM requests never reach
+        // it. The reflective Add only targets BatchState's own collections, whose Add methods are
+        // also called directly elsewhere, so trimming keeps them.
+        [System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage(
+            "Trimming",
+            "IL2075",
+            Justification = "Bench-only estimate; BatchState collection Add methods are statically referenced.")]
         private static BatchState CreateAtlasEstimateState(
             BatchState real,
             IPackFileContainer overlay)
