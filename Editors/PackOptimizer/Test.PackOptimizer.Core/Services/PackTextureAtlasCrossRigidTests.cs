@@ -11424,6 +11424,58 @@ oatlas_{index}.wsmodel",
             Assert.That(world.Fixture.Output.Keys, Has.None.Contain("_repack_"));
         }
 
+        // The copy what-if and the outside-texture tracing only feed report sections: without
+        // ReportDiagnostics they must not run, and the real result must be the same.
+        [Test]
+        public void SharedRepack_ReportOnlyWhatIfAndTracing_RunOnlyWithReportDiagnostics_AndNeverChangeTheResult()
+        {
+            (object Result, string Report, object World) Run(bool diagnostics)
+            {
+                var world = BuildStandardSrWorld(secondLod: false);
+                world.AddTexture("textures\\sr_n3.dds", 48, "BC3", false, 6);
+                world.AddTexture("textures\\sr_b4.dds", 1024, "BC1", true, 7);
+                world.Fixture.AddMaterial(SrMaterialPath("m3"), (SrBase, "textures\\sr_b1.dds"), (SrNormal, "textures\\sr_n3.dds"));
+                world.Fixture.AddMaterial(SrMaterialPath("m4"), (SrBase, "textures\\sr_b4.dds"), (SrNormal, "textures\\sr_n3.dds"));
+                var m1 = SrMaterialPath("m1");
+                var m2 = SrMaterialPath("m2");
+                var m3 = SrMaterialPath("m3");
+                var m4 = SrMaterialPath("m4");
+                world.AddModel(
+                    SrRigid, SrWs, SrRoot,
+                    SrRigidFactory([(m1, SrBlocks((2, 3))), (m2, SrBlocks((10, 4))), (m3, SrBlocks((3, 3)))]),
+                    [[m1, m2, m3]]);
+                world.AddModel(SrRigid2, SrWs2, SrRoot2, SrRigidFactory([(m4, SrBlocks((1, 1)))]), [[m4]]);
+                world.Analyse();
+                SetStateProperty(world.State, "ReportDiagnostics", diagnostics);
+                object result = null!;
+                WithCopyRemovedDisabled(() => result = world.Run(analyse: false));
+                return (result, BuildSharedRepackSection(Enabled(world)), world);
+            }
+
+            static List<object> Contexts(object result)
+                => Get<IEnumerable>(result, "Outcomes").Cast<object>()
+                    .Select(outcome => outcome.GetType().GetProperty("Context", AnyInstance)!.GetValue(outcome)!)
+                    .Where(context => context != null)
+                    .ToList();
+
+            var (on, onReport, _) = Run(true);
+            var (off, offReport, _) = Run(false);
+
+            Assert.That(Contexts(on).Any(context => Get<object?>(context, "WhatIf") != null), Is.True);
+            Assert.That(Contexts(on).Any(context => Get<IDictionary>(context, "DroppedPartCauses").Count != 0), Is.True);
+            Assert.That(Contexts(off).All(context => Get<object?>(context, "WhatIf") == null), Is.True);
+            Assert.That(Contexts(off).All(context => Get<IDictionary>(context, "DroppedPartCauses").Count == 0), Is.True);
+            Assert.That(Contexts(off).All(context => Get<IDictionary>(context, "CandidateTrace").Count == 0), Is.True);
+            Assert.That(onReport, Does.Contain("Copy what-if (report only)"));
+            Assert.That(offReport, Does.Not.Contain("Copy what-if (report only)"));
+            Assert.That(offReport, Does.Contain("not computed (they need detailed report audits)"));
+            Assert.That(Get<int>(off, "Built"), Is.EqualTo(Get<int>(on, "Built")));
+            Assert.That(Get<int>(off, "DroppedByClosure"), Is.EqualTo(Get<int>(on, "DroppedByClosure")));
+            Assert.That(
+                Get<Dictionary<string, int>>(off, "PartDropReasons"),
+                Is.EquivalentTo(Get<Dictionary<string, int>>(on, "PartDropReasons")));
+        }
+
         [Test]
         public void SharedRepack_DefaultThresholdsAre128KiB()
         {

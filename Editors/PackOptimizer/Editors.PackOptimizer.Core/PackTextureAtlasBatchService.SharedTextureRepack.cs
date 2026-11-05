@@ -2448,7 +2448,8 @@ namespace Editors.PackOptimizer.Core
                         result.CrossRigidGeneratedRigidsConsidered.Add(rigidPath);
                     else if (state.CrossRigidChangedRigids.Contains(rigidPath))
                         result.CrossRigidSourceRigidsConsidered.Add(rigidPath);
-                    if (generatedRigid || state.CrossRigidChangedRigids.Contains(rigidPath))
+                    if (state.ReportDiagnostics &&
+                        (generatedRigid || state.CrossRigidChangedRigids.Contains(rigidPath)))
                         result.CrossRigidRigidReasons[rigidPath] = rigidReason ?? (loaded == null ? "the rigid could not be read" : null);
                     item = new SharedRepackSetRigid
                     {
@@ -2932,7 +2933,8 @@ namespace Editors.PackOptimizer.Core
                 }
 
                 attempt.Context.FallbackReason = fallbackNote;
-                if (attempt.Context.RemovedTextures.Values.Any(item =>
+                // Report only: the what-if is a full extra plan, so it runs only with ReportDiagnostics.
+                if (state.ReportDiagnostics && attempt.Context.RemovedTextures.Values.Any(item =>
                         item.Reason is SharedRepackReasonMixed or SharedRepackReasonBlockedTexture))
                 {
                     attempt.Context.WhatIf = RunCopyWhatIf();
@@ -5716,11 +5718,13 @@ namespace Editors.PackOptimizer.Core
                 dropped.Add(part.Key);
                 droppedParts.Add(part);
                 dropReasonOf[part.Key] = reason;
-                var partRoot = reason is SharedRepackReasonMixed or SharedRepackReasonBlockedTexture
+                // The outside-texture tracing only feeds report sections, so it is skipped without ReportDiagnostics.
+                var partRoot = state.ReportDiagnostics && reason is SharedRepackReasonMixed or SharedRepackReasonBlockedTexture
                     ? ClassifyOutside(part)
                     : new SharedRepackClosureRoot(reason, null);
                 rootOfPart[part.Key] = partRoot;
-                merge.DroppedPartCauses[part.Key] = (reason, partRoot);
+                if (state.ReportDiagnostics)
+                    merge.DroppedPartCauses[part.Key] = (reason, partRoot);
                 foreach (var texture in part.Textures.Where(members.Contains))
                 {
                     NoteRemoved(texture, reason);
@@ -6049,7 +6053,7 @@ namespace Editors.PackOptimizer.Core
                     .ToList();
                 merge.CandidateTrace.Clear();
                 merge.CandidateTextures.Clear();
-                foreach (var traced in candidates)
+                foreach (var traced in candidates.Where(_ => state.ReportDiagnostics))
                 {
                     if (!dropped.Contains(traced.Key) && !traced.Textures.Overlaps(members))
                     {
@@ -13065,7 +13069,7 @@ namespace Editors.PackOptimizer.Core
             }
         }
 
-        private static void AppendSharedRepackEstimateFunnel(StringBuilder sb, SharedTextureRepackResult result)
+        private static void AppendSharedRepackEstimateFunnel(StringBuilder sb, BatchState state, SharedTextureRepackResult result)
         {
             if (result.Outcomes.Count == 0)
                 return;
@@ -13112,8 +13116,16 @@ namespace Editors.PackOptimizer.Core
                 (accounted == total ? "(reconciles)" : "(DOES NOT RECONCILE)"));
 
             AppendSharedRepackClosureCauses(sb, result, builtOutcomes);
-            AppendSharedRepackMixedMaterials(sb, result, builtEstimate <= 0 ? 0 : (double)actual / builtEstimate);
-            AppendSharedRepackFailedMerges(sb, result);
+            if (state.ReportDiagnostics)
+            {
+                AppendSharedRepackMixedMaterials(sb, result, builtEstimate <= 0 ? 0 : (double)actual / builtEstimate);
+                AppendSharedRepackFailedMerges(sb, result);
+            }
+            else
+            {
+                sb.AppendLine(
+                    "Mixed materials, copy what-if and failed merged attempts: not computed (they need detailed report audits).");
+            }
 
             AppendSharedRepackPageWaste(sb, result);
             AppendSharedRepackPackingSimulation(sb, result);
@@ -13476,7 +13488,10 @@ namespace Editors.PackOptimizer.Core
                     $"{result.CrossRigidGeneratedRigidsConsidered.Count:N0} touched by a plan attempt (touched includes " +
                     $"failed merged attempts and sets that never paid off, so the rest are not blocked rigids; " +
                     $"see the outcomes below).");
-                AppendSharedRepackCrossRigidOutcomes(sb, state, result);
+                if (state.ReportDiagnostics)
+                    AppendSharedRepackCrossRigidOutcomes(sb, state, result);
+                else
+                    sb.AppendLine("Cross-rigid rigid outcomes: not computed (they need detailed report audits).");
             }
 
             sb.AppendLine(
@@ -13526,7 +13541,7 @@ namespace Editors.PackOptimizer.Core
             sb.AppendLine(
                 $"  Check: {accounted:N0} accounted of {result.SetsConsidered:N0} considered " +
                 (accounted == result.SetsConsidered ? "(reconciles)" : "(DOES NOT RECONCILE)"));
-            AppendSharedRepackEstimateFunnel(sb, result);
+            AppendSharedRepackEstimateFunnel(sb, state, result);
             sb.AppendLine(
                 $"Merged plans (a set whose material shares textures with unprocessed sets takes them in, up to " +
                 $"{SharedRepackMaximumMergedSets} sets, {SharedRepackMaximumMergedRigids} source rigids and " +
