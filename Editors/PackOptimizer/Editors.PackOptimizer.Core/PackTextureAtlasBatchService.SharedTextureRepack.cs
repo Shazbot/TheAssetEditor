@@ -1157,6 +1157,13 @@ namespace Editors.PackOptimizer.Core
             public SharedRepackMergeContext? FailedMerged { get; set; }
             public string? FailedMergedFailure { get; set; }
             public List<string> FailedMergedNotes { get; } = [];
+            // Report only: why each part of the plan was dropped, with its root cause.
+            public Dictionary<MeshKey, (string Reason, SharedRepackClosureRoot Root)> DroppedPartCauses { get; } = [];
+            // Report only: what the last closure pass did with each candidate part ("moved", "dropped" or
+            // "unrelated: why none of its textures is a member of the plan").
+            public Dictionary<MeshKey, string> CandidateTrace { get; } = [];
+            // Report only: of an unrelated part, up to 3 of its textures with the decision index of their set (-1: none).
+            public Dictionary<MeshKey, List<(string Texture, int SetIndex)>> CandidateTextures { get; } = [];
         }
 
         private sealed record SharedRepackClosureRoot(string Category, string? OtherSet);
@@ -1361,6 +1368,8 @@ namespace Editors.PackOptimizer.Core
             // them) or generated; they are rewritten like any other rigid.
             public HashSet<string> CrossRigidSourceRigidsConsidered { get; } = new(StringComparer.OrdinalIgnoreCase);
             public HashSet<string> CrossRigidGeneratedRigidsConsidered { get; } = new(StringComparer.OrdinalIgnoreCase);
+            // Report only: the rigid-level ineligibility reason (null: eligible) of each considered cross-rigid rigid.
+            public Dictionary<string, string?> CrossRigidRigidReasons { get; } = new(StringComparer.OrdinalIgnoreCase);
             public int MergedIntoOther { get; set; }
             public int DroppedByClosure { get; set; }
             public int NotBuildable { get; set; }
@@ -2439,6 +2448,8 @@ namespace Editors.PackOptimizer.Core
                         result.CrossRigidGeneratedRigidsConsidered.Add(rigidPath);
                     else if (state.CrossRigidChangedRigids.Contains(rigidPath))
                         result.CrossRigidSourceRigidsConsidered.Add(rigidPath);
+                    if (generatedRigid || state.CrossRigidChangedRigids.Contains(rigidPath))
+                        result.CrossRigidRigidReasons[rigidPath] = rigidReason ?? (loaded == null ? "the rigid could not be read" : null);
                     item = new SharedRepackSetRigid
                     {
                         Generated = generatedRigid,
@@ -5709,6 +5720,7 @@ namespace Editors.PackOptimizer.Core
                     ? ClassifyOutside(part)
                     : new SharedRepackClosureRoot(reason, null);
                 rootOfPart[part.Key] = partRoot;
+                merge.DroppedPartCauses[part.Key] = (reason, partRoot);
                 foreach (var texture in part.Textures.Where(members.Contains))
                 {
                     NoteRemoved(texture, reason);
@@ -6035,6 +6047,32 @@ namespace Editors.PackOptimizer.Core
                 var moved = candidates
                     .Where(part => !dropped.Contains(part.Key) && part.Textures.Overlaps(members))
                     .ToList();
+                merge.CandidateTrace.Clear();
+                merge.CandidateTextures.Clear();
+                foreach (var traced in candidates)
+                {
+                    if (!dropped.Contains(traced.Key) && !traced.Textures.Overlaps(members))
+                    {
+                        merge.CandidateTextures[traced.Key] = traced.Textures
+                            .OrderBy(texture => texture, StringComparer.Ordinal).Take(3)
+                            .Select(texture => (texture,
+                                setByTexture.TryGetValue(texture, out var ownSet) &&
+                                merge.IndexOfSet.TryGetValue(ownSet, out var ownIndex) ? ownIndex : -1))
+                            .ToList();
+                    }
+
+                    merge.CandidateTrace[traced.Key] = dropped.Contains(traced.Key)
+                        ? "dropped"
+                        : traced.Textures.Overlaps(members)
+                            ? "moved"
+                            : "unrelated: " + (traced.Textures.Count == 0
+                                ? "the part has no textures"
+                                : string.Join(" / ", traced.Textures.OrderBy(texture => texture, StringComparer.Ordinal).Take(2)
+                                    .Select(texture => merge.RemovedTextures.TryGetValue(texture, out var gone)
+                                        ? "left the plan: " + gone.Reason
+                                        : isUniform(texture) ? "uniform texture" : "not a member of the plan")));
+                }
+
                 if (moved.Count == 0 || members.Count == 0)
                 {
                     // What is still a member has no rewritable user at all.
@@ -13125,6 +13163,181 @@ namespace Editors.PackOptimizer.Core
                 => text.Length <= length ? text : text[..length] + "...";
         }
 
+        // Report only: the outcome of every cross-rigid rigid a considered set touched, and for the ones
+        // not rewritten the cause chain (rigid ineligible, else the plans that held it and why their
+        // parts of it were dropped, else the set outcome).
+        private static void AppendSharedRepackCrossRigidOutcomes(
+            StringBuilder sb,
+            BatchState state,
+            SharedTextureRepackResult result)
+        {
+            const int cap = 10;
+            var rigids = result.CrossRigidGeneratedRigidsConsidered
+                .Select(path => (Path: path, Generated: true))
+                .Concat(result.CrossRigidSourceRigidsConsidered.Select(path => (Path: path, Generated: false)))
+                .OrderBy(item => item.Generated ? 0 : 1)
+                .ThenBy(item => item.Path, StringComparer.Ordinal)
+                .ToList();
+            if (rigids.Count == 0)
+                return;
+
+            static string Top(IEnumerable<(string Cause, long Weight)> items, string fallback)
+                => items.GroupBy(item => item.Cause, StringComparer.Ordinal)
+                       .OrderByDescending(group => group.Sum(item => item.Weight))
+                       .ThenBy(group => group.Key, StringComparer.Ordinal)
+                       .Select(group => group.Key)
+                       .FirstOrDefault() ?? fallback;
+
+            // (rigid, kind) -> outcome class, cause, sets (distinct outcome indices).
+            var rows = new List<(string Path, bool Generated, string Class, string Cause, List<int> Sets, string Detail)>();
+            foreach (var (path, generated) in rigids)
+            {
+                var rewritten = result.RepackedRigids.Contains(path);
+                var rigidReason = result.CrossRigidRigidReasons.GetValueOrDefault(path);
+                var holders = new List<(int Index, SharedRepackSetOutcome Outcome, SharedRepackMergeContext Context, bool FailedMerged)>();
+                for (var index = 0; index < result.Outcomes.Count; index++)
+                {
+                    var outcome = result.Outcomes[index];
+                    var context = outcome.Context;
+                    if (context == null)
+                        continue;
+                    if (context.Rigids.Any(item => item.Path.Equals(path, StringComparison.OrdinalIgnoreCase)))
+                        holders.Add((index, outcome, context, false));
+                    var failed = context.FailedMerged;
+                    if (failed != null && failed.Rigids.Any(item => item.Path.Equals(path, StringComparison.OrdinalIgnoreCase)))
+                        holders.Add((index, outcome, failed, true));
+                }
+
+                IEnumerable<(string Cause, long Weight)> Unrelated(SharedRepackMergeContext context)
+                    => context.CandidateTrace
+                        .Where(pair => pair.Key.GeometryPath.Equals(path, StringComparison.OrdinalIgnoreCase) &&
+                                       pair.Value.StartsWith("unrelated: ", StringComparison.Ordinal))
+                        .Select(pair => (Cause: pair.Value["unrelated: ".Length..], Weight: 1L));
+
+                string Sample(SharedRepackMergeContext context)
+                    => string.Join(" | ", context.CandidateTextures
+                        .Where(pair => pair.Key.GeometryPath.Equals(path, StringComparison.OrdinalIgnoreCase))
+                        .OrderBy(pair => pair.Key.LodIndex).ThenBy(pair => pair.Key.PartIndex)
+                        .Take(3)
+                        .Select(pair => $"lod{pair.Key.LodIndex} part{pair.Key.PartIndex}: " + string.Join(", ", pair.Value.Select(item =>
+                            System.IO.Path.GetFileName(item.Texture.Replace('\\', '/')) +
+                            (item.SetIndex < 0 ? " (no set)" : $" (set {item.SetIndex}: {result.Outcomes[item.SetIndex].Bucket})")))));
+
+                IEnumerable<(string Cause, long Weight)> DropCauses(SharedRepackMergeContext context)
+                    => context.DroppedPartCauses
+                        .Where(pair => pair.Key.GeometryPath.Equals(path, StringComparison.OrdinalIgnoreCase))
+                        .Select(pair => (Cause: pair.Value.Root.Category, Weight: 1L));
+
+                if (rewritten)
+                {
+                    var builtDrops = holders
+                        .Where(item => !item.FailedMerged && item.Outcome.Bucket == SharedRepackBucketBuilt)
+                        .SelectMany(item => DropCauses(item.Context))
+                        .ToList();
+                    rows.Add((path, generated, builtDrops.Count == 0 ? "rewritten" : "rewritten partly",
+                        builtDrops.Count == 0 ? string.Empty : Top(builtDrops, string.Empty),
+                        holders.Select(item => item.Index).Distinct().ToList(),
+                        builtDrops.Count == 0 ? string.Empty : $"{builtDrops.Count:N0} part(s) dropped"));
+                    continue;
+                }
+
+                if (rigidReason != null)
+                {
+                    rows.Add((path, generated, "not rewritten", "rigid ineligible: " + rigidReason,
+                        holders.Select(item => item.Index).Distinct().ToList(), string.Empty));
+                    continue;
+                }
+
+                var final = holders.Where(item => !item.FailedMerged).ToList();
+                var builtHolder = final.FirstOrDefault(item => item.Outcome.Bucket == SharedRepackBucketBuilt);
+                if (builtHolder.Outcome != null)
+                {
+                    var causes = DropCauses(builtHolder.Context).ToList();
+                    rows.Add((path, generated, "not rewritten",
+                        "in a built plan, none of its parts moved: " + (causes.Count != 0
+                            ? "dropped: " + Top(causes, string.Empty)
+                            : Top(Unrelated(builtHolder.Context), "the rigid has no part in the plan")),
+                        [builtHolder.Index], $"{causes.Count:N0} part(s) dropped, {Unrelated(builtHolder.Context).Count():N0} unrelated; e.g. {Sample(builtHolder.Context)}"));
+                    continue;
+                }
+
+                var closureHolders = final.Where(item => item.Outcome.Bucket != SharedRepackBucketBuilt).ToList();
+                if (closureHolders.Count != 0)
+                {
+                    var causes = closureHolders.SelectMany(item => DropCauses(item.Context)).ToList();
+                    var bucket = closureHolders[0].Outcome.Bucket;
+                    string cause;
+                    if (causes.Count != 0)
+                    {
+                        cause = bucket + ": " + Top(causes, string.Empty);
+                    }
+                    else
+                    {
+                        var roots = closureHolders.SelectMany(item => item.Context.RemovedRoots.Values
+                            .Select(root => (Cause: root.Category, Weight: 1L))).ToList();
+                        var unrelated = closureHolders.SelectMany(item => Unrelated(item.Context)).ToList();
+                        cause = bucket + (unrelated.Count != 0
+                            ? " (none of its parts dropped, unrelated to the plan): " + Top(unrelated, string.Empty)
+                            : roots.Count == 0
+                                ? ": " + Shorten(closureHolders[0].Outcome.Reason ?? "no reason recorded", 90)
+                                : " (no part of this rigid dropped; set cause): " + Top(roots, string.Empty));
+                    }
+
+                    rows.Add((path, generated, "not rewritten", cause,
+                        closureHolders.Select(item => item.Index).Distinct().ToList(),
+                        Sample(closureHolders[0].Context)));
+                    continue;
+                }
+
+                var failedOnly = holders.Where(item => item.FailedMerged).ToList();
+                rows.Add((path, generated, "not rewritten",
+                    failedOnly.Count != 0
+                        ? "only in a merged attempt that failed (" +
+                          Top(failedOnly.Select(item => (Cause: Shorten(item.Outcome.Context!.FailedMergedFailure ?? "?", 110), Weight: 1L)), "?") +
+                          "); the alone retry did not include it"
+                        : "no set outcome holds it (listed by a set that was merged away or joined a plan that was not applied)",
+                    failedOnly.Select(item => item.Index).Distinct().ToList(), string.Empty));
+            }
+
+            sb.AppendLine("Cross-rigid rigid outcomes (diagnostic; sets = seed set estimates of the plans that held the rigid, not additive):");
+            foreach (var kind in new[] { true, false })
+            {
+                var group = rows.Where(row => row.Generated == kind).ToList();
+                sb.AppendLine(
+                    $"  {(kind ? "Generated" : "Source")} rigids: {group.Count:N0}; " +
+                    string.Join(", ", group.GroupBy(row => row.Class).OrderBy(g => g.Key, StringComparer.Ordinal)
+                        .Select(g => $"{g.Count():N0} {g.Key}")));
+            }
+
+            foreach (var kind in new[] { true, false })
+            {
+                var byCause = rows
+                    .Where(row => row.Generated == kind && row.Class != "rewritten")
+                    .GroupBy(row => row.Class + " | " + row.Cause, StringComparer.Ordinal)
+                    .Select(group => (Key: group.Key, Rows: group.ToList(),
+                        Sets: group.SelectMany(row => row.Sets).Distinct().ToList()))
+                    .OrderByDescending(item => item.Rows.Count)
+                    .ThenBy(item => item.Key, StringComparer.Ordinal)
+                    .ToList();
+                sb.AppendLine($"  {(kind ? "Generated" : "Source")} rigids not (fully) rewritten, by cause:");
+                foreach (var item in byCause)
+                {
+                    var estimate = item.Sets.Sum(index => Math.Max(0, result.Outcomes[index].Estimate));
+                    sb.AppendLine(
+                        $"    {item.Rows.Count:N0} rigid(s), {item.Sets.Count:N0} set(s) with {estimate:N0} bytes estimated: {item.Key}");
+                    foreach (var row in item.Rows.Take(cap))
+                    {
+                        sb.AppendLine(
+                            $"      {row.Path}{(row.Detail.Length == 0 ? string.Empty : " (" + row.Detail + ")")}; sets: " +
+                            string.Join("; ", row.Sets.Take(3).Select(index => result.Outcomes[index].Label + " = " +
+                                result.Outcomes[index].Bucket + " " + result.Outcomes[index].Estimate.ToString("N0") +
+                                (result.Outcomes[index].Reason == null ? string.Empty : " [" + Shorten(result.Outcomes[index].Reason!, 140) + "]"))) +
+                            (row.Sets.Count > 3 ? $"; +{row.Sets.Count - 3:N0} more" : string.Empty));
+                    }
+                }
+            }
+        }
+
         private static void AppendSharedTextureRepackSection(StringBuilder sb, BatchState state)
         {
             sb.AppendLine("Shared texture repack");
@@ -13258,10 +13471,12 @@ namespace Editors.PackOptimizer.Core
                     $"Cross-rigid merging ran first: its source rigids (kept in the pack, the generated models copy " +
                     $"their parts) and the rigids it generated use the same textures, so they are rewritten like any " +
                     $"other user, with the same charts and materials. Source rigids it relied on: " +
-                    $"{sourceRewritten:N0} rewritten of {result.CrossRigidSourceRigidsConsidered.Count:N0} in considered sets. " +
+                    $"{sourceRewritten:N0} rewritten of {result.CrossRigidSourceRigidsConsidered.Count:N0} touched by a plan attempt. " +
                     $"Generated rigids: {generatedRewritten:N0} rewritten of " +
-                    $"{result.CrossRigidGeneratedRigidsConsidered.Count:N0} in considered sets (an ineligible " +
-                    $"generated rigid drops its parts like any other rigid).");
+                    $"{result.CrossRigidGeneratedRigidsConsidered.Count:N0} touched by a plan attempt (touched includes " +
+                    $"failed merged attempts and sets that never paid off, so the rest are not blocked rigids; " +
+                    $"see the outcomes below).");
+                AppendSharedRepackCrossRigidOutcomes(sb, state, result);
             }
 
             sb.AppendLine(
