@@ -28,6 +28,8 @@ namespace Editors.PackOptimizer.Core
             int potWidth,
             int potHeight,
             Func<int, int, (int Width, int Height)?> trim,
+            IReadOnlyList<(int X, int Y)> slotExponents,
+            bool cacheable,
             int currentWidth,
             int currentHeight,
             Func<int, int, long> cutBytes,
@@ -49,12 +51,9 @@ namespace Editors.PackOptimizer.Core
 
             if (allowRectangles)
             {
-                var rotated = new bool[sizes.Count];
-                if (SharedRepackRectPacker.TryPackMinimumTrimmedCanvas(
-                        sizes, cell, potWidth, potHeight, trim, SharedRepackTrimmedPackingWidths,
-                        new SharedRepackSimBudget(SharedRepackLayoutOperationBudget),
-                        out var width, out var height, out var positions, mayRotate, rotated) &&
-                    rotated.Contains(true) && cutBytes(width, height) < bestBytes)
+                var (ok, width, height, positions, rotated) = SearchSharedRepackRotatedRect(
+                    sizes, mayRotate, cell, potWidth, potHeight, trim, slotExponents, cacheable);
+                if (ok && rotated!.Contains(true) && cutBytes(width, height) < bestBytes)
                 {
                     best = new SharedRepackRotatedLayout
                     {
@@ -72,12 +71,9 @@ namespace Editors.PackOptimizer.Core
                 var emptyCharts = 0;
                 foreach (var chart in pageCharts)
                     masks.Add(BuildSharedRepackChartMask(chart, cell, ref emptyCharts));
-                var rotated = new bool[masks.Count];
-                if (SharedRepackMaskPacker.TryPackMinimumTrimmedCanvas(
-                        masks, cell, potWidth, potHeight, trim, SharedRepackTrimmedPackingWidths,
-                        (long)bestWidth * bestHeight, new SharedRepackSimBudget(SharedRepackMaskSimBudget),
-                        out var width, out var height, out var positions, mayRotate, rotated) &&
-                    rotated.Contains(true) && cutBytes(width, height) < bestBytes)
+                var (ok, width, height, positions, rotated) = SearchSharedRepackRotatedMask(
+                    masks, mayRotate, cell, potWidth, potHeight, trim, slotExponents, (long)bestWidth * bestHeight, cacheable);
+                if (ok && rotated!.Contains(true) && cutBytes(width, height) < bestBytes)
                 {
                     best = new SharedRepackRotatedLayout
                     {
@@ -88,6 +84,59 @@ namespace Editors.PackOptimizer.Core
 
             return best;
         }
+
+        // The two rotated searches, memoised like the unrotated basis searches (and only when cacheable: an
+        // aspect-restricted trim depends on more than the key). The cached arrays are only read.
+        private static SharedRepackBasisSearchResult SearchSharedRepackRotatedRect(
+            IReadOnlyList<(int Width, int Height)> pageSizes,
+            bool[] mayRotate,
+            int cell,
+            int basisWidth,
+            int basisHeight,
+            Func<int, int, (int Width, int Height)?> trim,
+            IReadOnlyList<(int X, int Y)> slotExponents,
+            bool cacheable)
+            => CacheSharedRepackBasisSearch(
+                cacheable,
+                SharedRepackBasisSearchKey(
+                    "RR", cell, basisWidth, basisHeight, slotExponents,
+                    string.Join(",", pageSizes.Select((size, index) => $"{size.Width}x{size.Height}:{(mayRotate[index] ? 1 : 0)}"))),
+                () =>
+                {
+                    var rotated = new bool[pageSizes.Count];
+                    return SharedRepackRectPacker.TryPackMinimumTrimmedCanvas(
+                        pageSizes, cell, basisWidth, basisHeight, trim, SharedRepackTrimmedPackingWidths,
+                        new SharedRepackSimBudget(SharedRepackLayoutOperationBudget),
+                        out var width, out var height, out var positions, mayRotate, rotated)
+                        ? new(true, width, height, positions, rotated)
+                        : default;
+                });
+
+        private static SharedRepackBasisSearchResult SearchSharedRepackRotatedMask(
+            IReadOnlyList<SharedRepackMask> masks,
+            bool[] mayRotate,
+            int cell,
+            int basisWidth,
+            int basisHeight,
+            Func<int, int, (int Width, int Height)?> trim,
+            IReadOnlyList<(int X, int Y)> slotExponents,
+            long areaLimit,
+            bool cacheable)
+            => CacheSharedRepackBasisSearch(
+                cacheable,
+                SharedRepackBasisSearchKey(
+                    $"MR{areaLimit}", cell, basisWidth, basisHeight, slotExponents,
+                    string.Join(",", masks.Select((mask, index) => $"{mask.Width}x{mask.Height}:{mask.Hash():x}:{(mayRotate[index] ? 1 : 0)}"))),
+                () =>
+                {
+                    var rotated = new bool[masks.Count];
+                    return SharedRepackMaskPacker.TryPackMinimumTrimmedCanvas(
+                        masks, cell, basisWidth, basisHeight, trim, SharedRepackTrimmedPackingWidths,
+                        areaLimit, new SharedRepackSimBudget(SharedRepackMaskSimBudget),
+                        out var width, out var height, out var positions, mayRotate, rotated)
+                        ? new(true, width, height, positions, rotated)
+                        : default;
+                });
 
         // The footprint mask of a page chart: its mask, turned when the chart is.
         private static SharedRepackMask GetSharedRepackFootprintMask(SharedRepackMask source, bool rotated)

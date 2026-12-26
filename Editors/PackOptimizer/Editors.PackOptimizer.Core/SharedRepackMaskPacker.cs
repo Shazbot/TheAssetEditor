@@ -4,6 +4,11 @@ namespace Editors.PackOptimizer.Core
     internal sealed class SharedRepackMask
     {
         private readonly ulong[] bits;
+        private RunTable? runs;
+
+        // Each row's runs of set cells, for the packer: row y has Runs[RowStart[y] .. RowStart[y + 1] - 1].
+        // A run longer than 64 cells is split.
+        internal sealed record RunTable(int[] RowStart, (int Start, int Length)[] Runs);
 
         public SharedRepackMask(int width, int height)
         {
@@ -19,7 +24,11 @@ namespace Editors.PackOptimizer.Core
 
         public bool Get(int x, int y) => (bits[y * Words + (x >> 6)] >> (x & 63) & 1) != 0;
 
-        public void Set(int x, int y) => bits[y * Words + (x >> 6)] |= 1UL << (x & 63);
+        public void Set(int x, int y)
+        {
+            bits[y * Words + (x >> 6)] |= 1UL << (x & 63);
+            runs = null;
+        }
 
         // Sets x in [left, right) of one row (clamped to the mask).
         public void SetRange(int y, int left, int right)
@@ -35,6 +44,37 @@ namespace Editors.PackOptimizer.Core
                 bits[y * Words + word] |= run;
                 x = end;
             }
+
+            runs = null;
+        }
+
+        // Built on first use and kept until the mask changes.
+        internal RunTable Runs()
+        {
+            if (runs != null)
+                return runs;
+            var rowStart = new int[Height + 1];
+            var result = new List<(int Start, int Length)>();
+            for (var y = 0; y < Height; y++)
+            {
+                for (var x = 0; x < Width;)
+                {
+                    if (!Get(x, y))
+                    {
+                        x++;
+                        continue;
+                    }
+
+                    var start = x;
+                    while (x < Width && x - start < 64 && Get(x, y))
+                        x++;
+                    result.Add((start, x - start));
+                }
+
+                rowStart[y + 1] = result.Count;
+            }
+
+            return runs = new RunTable(rowStart, result.ToArray());
         }
 
         public int Area()
@@ -206,15 +246,35 @@ namespace Editors.PackOptimizer.Core
             long areaLimit = 0,
             IReadOnlyList<SharedRepackMask?>? rotatedMasks = null,
             bool[]? rotated = null)
+            => TryPackInOrder(
+                masks, OrderOf(masks, areas, mode), EffectiveWidest(masks, rotatedMasks), width, height, budget,
+                out positions, out right, out bottom, rule, areaLimit, rotatedMasks, rotated);
+
+        // TryPack with the order and the widest mask worked out by the caller (both the same for every width).
+        private static bool TryPackInOrder(
+            IReadOnlyList<SharedRepackMask> masks,
+            int[] order,
+            int widest,
+            int width,
+            int height,
+            SharedRepackSimBudget? budget,
+            out (int X, int Y)[] positions,
+            out int right,
+            out int bottom,
+            int rule,
+            long areaLimit,
+            IReadOnlyList<SharedRepackMask?>? rotatedMasks,
+            bool[]? rotated)
         {
             positions = new (int X, int Y)[masks.Count];
             right = bottom = 0;
             var words = (width + 63) >> 6;
-            var stride = words + 1;
+            // Zero words past the row's end, so the bit-parallel search can read past it unchecked.
+            var stride = words + 2;
             var canvas = new ulong[(height + 2) * stride];
-            var widest = EffectiveWidest(masks, rotatedMasks);
-            var shifted = new ulong[stride + 1];
-            foreach (var index in OrderOf(masks, areas, mode))
+            // Scratch of the search: one entry per mask row (no mask taller than the canvas is searched).
+            var history = new ulong[Math.Max(0, height)];
+            foreach (var index in order)
             {
                 var mask = masks[index];
                 var alternative = rotatedMasks?[index];
@@ -225,12 +285,12 @@ namespace Editors.PackOptimizer.Core
 
                 int x = 0, y = 0, plainBottom = 0, plainContact = 0;
                 var found = fits && FindPosition(
-                    canvas, stride, mask, width, height, bottom, rule, budget, shifted, out x, out y, out plainBottom, out plainContact);
+                    canvas, stride, mask, width, height, bottom, rule, budget, history, out x, out y, out plainBottom, out plainContact);
                 var useRotated = false;
                 if (alternativeFits && !(budget is { Exceeded: true }))
                 {
                     if (FindPosition(
-                            canvas, stride, alternative!, width, height, bottom, rule, budget, shifted,
+                            canvas, stride, alternative!, width, height, bottom, rule, budget, history,
                             out var rotatedX, out var rotatedY, out var rotatedBottom, out var rotatedContact))
                     {
                         // Ties prefer the unrotated mask.
@@ -275,15 +335,22 @@ namespace Editors.PackOptimizer.Core
             return widest;
         }
 
+        // The first place (by row, then column) or, for Contact, the best touching one. A row's x positions
+        // are tested 64 at a time (bit-parallel), with the budget counted as if they were tried one by one:
+        // one operation per position, one per mask row passed before the first overlapping row, and the mask
+        // height for each legal Contact position. A chunk that could spend the budget is redone one position
+        // at a time, so the search stops at exactly the same operation. history: at least mask.Height long.
         private static bool FindPosition(
             ulong[] canvas, int stride, SharedRepackMask mask, int width, int height, int bottom,
-            int rule, SharedRepackSimBudget? budget, ulong[] shifted, out int bestX, out int bestY,
+            int rule, SharedRepackSimBudget? budget, ulong[] history, out int bestX, out int bestY,
             out int foundBottom, out int foundContact)
         {
             bestX = bestY = 0;
             foundBottom = foundContact = 0;
             var found = false;
             int bestBottom = 0, bestContact = -1;
+            var runs = mask.Runs();
+            var positions = width - mask.Width + 1;
             // A row at or below the used bottom is empty, so nothing past it is better than it.
             var lastRow = rule == FirstFit ? height - mask.Height : Math.Min(height - mask.Height, bottom);
             for (var y = 0; y <= lastRow; y++)
@@ -291,38 +358,88 @@ namespace Editors.PackOptimizer.Core
                 var newBottom = Math.Max(bottom, y + mask.Height);
                 if (found && newBottom > bestBottom)
                     break;
-                for (var x = 0; x + mask.Width <= width; x++)
+                for (var first = 0; first < positions; first += 64)
                 {
-                    if (budget != null)
+                    var count = Math.Min(64, positions - first);
+                    var legal = LegalPositions(canvas, stride, runs, mask.Height, first, count, y, bottom, history, out var cost, out var rows);
+                    if (rule == FirstFit && legal != 0)
                     {
-                        budget.Operations++;
-                        if (budget.Exceeded)
-                            return false;
+                        // Only the positions up to the first legal one are tried.
+                        var offset = System.Numerics.BitOperations.TrailingZeroCount(legal);
+                        var tried = ulong.MaxValue >> (63 - offset);
+                        cost = offset + 1;
+                        for (var row = 0; row < rows; row++)
+                            cost += System.Numerics.BitOperations.PopCount(history[row] & tried);
+                        // Rows past the used bottom: only the found position is left among the tried ones.
+                        cost += mask.Height - rows;
+                    }
+                    else if (rule != FirstFit)
+                    {
+                        cost += (long)System.Numerics.BitOperations.PopCount(legal) * mask.Height;
                     }
 
-                    if (Overlaps(canvas, stride, mask, x, y, budget))
-                        continue;
+                    if (budget != null)
+                    {
+                        if (budget.Operations + cost > budget.MaximumOperations)
+                        {
+                            // The budget may run out inside this chunk: try its positions one by one.
+                            for (var x = first; x < first + count; x++)
+                            {
+                                budget.Operations++;
+                                if (budget.Exceeded)
+                                    return false;
+                                if (Overlaps(canvas, stride, mask, x, y, budget))
+                                    continue;
+                                if (rule == FirstFit)
+                                {
+                                    bestX = x;
+                                    bestY = y;
+                                    foundBottom = newBottom;
+                                    foundContact = -(y * (width + 1) + x);
+                                    return true;
+                                }
+
+                                var contact = ContactOf(canvas, stride, mask, x, y);
+                                budget.Operations += mask.Height;
+                                if (found && contact <= bestContact)
+                                    continue;
+                                found = true;
+                                bestBottom = newBottom;
+                                bestContact = contact;
+                                bestX = x;
+                                bestY = y;
+                            }
+
+                            continue;
+                        }
+
+                        budget.Operations += cost;
+                    }
 
                     if (rule == FirstFit)
                     {
-                        bestX = x;
+                        if (legal == 0)
+                            continue;
+                        bestX = first + System.Numerics.BitOperations.TrailingZeroCount(legal);
                         bestY = y;
                         foundBottom = newBottom;
                         // Earlier (row, then column) is better: the score a rotated placement is compared by.
-                        foundContact = -(y * (width + 1) + x);
+                        foundContact = -(y * (width + 1) + bestX);
                         return true;
                     }
 
-                    var contact = ContactOf(canvas, stride, mask, x, y, shifted);
-                    if (budget != null)
-                        budget.Operations += mask.Height;
-                    if (found && contact <= bestContact)
-                        continue;
-                    found = true;
-                    bestBottom = newBottom;
-                    bestContact = contact;
-                    bestX = x;
-                    bestY = y;
+                    for (; legal != 0; legal &= legal - 1)
+                    {
+                        var x = first + System.Numerics.BitOperations.TrailingZeroCount(legal);
+                        var contact = ContactOf(canvas, stride, mask, x, y);
+                        if (found && contact <= bestContact)
+                            continue;
+                        found = true;
+                        bestBottom = newBottom;
+                        bestContact = contact;
+                        bestX = x;
+                        bestY = y;
+                    }
                 }
             }
 
@@ -331,8 +448,67 @@ namespace Editors.PackOptimizer.Core
             return found;
         }
 
+        // Of the positions x = first .. first + count - 1 at row y, those where the mask hits nothing (bit
+        // x - first). cost: count plus the mask rows each position passes before its first overlap. history:
+        // the positions left after each of the first `rows` mask rows; the rows after them change nothing.
+        private static ulong LegalPositions(
+            ulong[] canvas, int stride, SharedRepackMask.RunTable runs, int maskHeight, int first, int count,
+            int y, int bottom, ulong[] history, out long cost, out int rows)
+        {
+            var alive = ulong.MaxValue >> (64 - count);
+            cost = count;
+            rows = 0;
+            // Canvas rows at or below the used bottom are empty, so those mask rows block nothing.
+            var occupied = Math.Min(maskHeight, Math.Max(0, bottom - y));
+            while (rows < occupied)
+            {
+                var offset = (y + rows) * stride;
+                var end = runs.RowStart[rows + 1];
+                for (var run = runs.RowStart[rows]; run < end && alive != 0; run++)
+                {
+                    var (start, length) = runs.Runs[run];
+                    alive &= ~Blocked(canvas, offset, first + start, length);
+                }
+
+                history[rows++] = alive;
+                if (alive == 0)
+                    return 0;
+                cost += System.Numerics.BitOperations.PopCount(alive);
+            }
+
+            cost += (long)System.Numerics.BitOperations.PopCount(alive) * (maskHeight - rows);
+            return alive;
+        }
+
+        // Bit i: one of the canvas cells position + i .. position + i + length - 1 of the row is taken
+        // (length at most 64): the row's next 128 cells, smeared down by doubling shifts.
+        private static ulong Blocked(ulong[] canvas, int offset, int position, int length)
+        {
+            var word = offset + (position >> 6);
+            var shift = position & 63;
+            var low = canvas[word];
+            var high = canvas[word + 1];
+            if (shift != 0)
+            {
+                low = (low >> shift) | (high << (64 - shift));
+                high = (high >> shift) | (canvas[word + 2] << (64 - shift));
+            }
+
+            var covered = 1;
+            for (; covered * 2 <= length; covered *= 2)
+            {
+                low |= (low >> covered) | (high << (64 - covered));
+                high |= high >> covered;
+            }
+
+            var rest = length - covered;
+            if (rest > 0)
+                low |= (low >> rest) | (high << (64 - rest));
+            return low;
+        }
+
         // Edges the mask would share with placed cells; the left wall and the top wall count as placed.
-        private static int ContactOf(ulong[] canvas, int stride, SharedRepackMask mask, int x, int y, ulong[] shifted)
+        private static int ContactOf(ulong[] canvas, int stride, SharedRepackMask mask, int x, int y)
         {
             var wordShift = x >> 6;
             var bitShift = x & 63;
@@ -340,22 +516,18 @@ namespace Editors.PackOptimizer.Core
             for (var row = 0; row < mask.Height; row++)
             {
                 var source = mask.Row(row);
-                Array.Clear(shifted);
-                for (var word = 0; word < source.Length; word++)
-                {
-                    var value = source[word];
-                    shifted[wordShift + word] |= value << bitShift;
-                    if (bitShift != 0)
-                        shifted[wordShift + word + 1] |= value >> (64 - bitShift);
-                }
-
                 var offset = (y + row) * stride;
                 var above = y + row - 1;
-                for (var word = wordShift; word <= wordShift + source.Length && word < stride; word++)
+                // The row shifted to x, a word at a time: carry holds the bits pushed into the next word.
+                var carry = 0UL;
+                for (var index = 0; index <= source.Length && wordShift + index < stride; index++)
                 {
-                    var cells = shifted[word];
+                    var value = index < source.Length ? source[index] : 0UL;
+                    var cells = (value << bitShift) | carry;
+                    carry = bitShift != 0 ? value >> (64 - bitShift) : 0UL;
                     if (cells == 0)
                         continue;
+                    var word = wordShift + index;
                     var here = canvas[offset + word];
                     var before = word == 0 ? 1UL : canvas[offset + word - 1] >> 63;
                     var after = word + 1 < stride ? canvas[offset + word + 1] << 63 : 0UL;
@@ -471,6 +643,8 @@ namespace Editors.PackOptimizer.Core
             var found = false;
             long total = areas.Sum(area => (long)area);
             var cellArea = (long)unit * unit;
+            // Each order is the same for every width and rule.
+            var orders = new int[OrderCount + ShuffleCount][];
             for (var variant = 0; variant < Math.Min(Variants.Length, VariantLimit); variant++)
             {
                 var (rule, mode) = Variants[variant];
@@ -485,7 +659,8 @@ namespace Editors.PackOptimizer.Core
                         continue;
                     var limit = (best - 1) / cellArea + 1;
                     var trialRotated = alternatives == null ? null : new bool[masks.Count];
-                    if (!TryPack(masks, areas, mode, width, cap, budget, out var trial, out var right, out var bottom, rule, limit, alternatives, trialRotated))
+                    var order = orders[mode] ??= OrderOf(masks, areas, mode);
+                    if (!TryPackInOrder(masks, order, widest, width, cap, budget, out var trial, out var right, out var bottom, rule, limit, alternatives, trialRotated))
                         continue;
                     if (trim(right * unit, bottom * unit) is not { } canvas)
                         continue;

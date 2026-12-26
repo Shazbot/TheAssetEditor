@@ -8014,9 +8014,9 @@ namespace Editors.PackOptimizer.Core
         internal static int SharedRepackBasisMaskMarginPercent = 125;
 
         internal readonly record struct SharedRepackBasisSearchResult(
-            bool Ok, int Width, int Height, (int X, int Y)[] Positions);
+            bool Ok, int Width, int Height, (int X, int Y)[] Positions, bool[]? Rotated = null);
 
-        // The extra-basis searches are pure functions of the page (sizes or masks), the basis, the trim rules and
+        // The extra-basis and rotated searches are pure functions of the page (sizes or masks), the basis, the trim rules and
         // the budgets, and the same page is laid out again by the padding variants and the merged/tight re-layouts,
         // so their results are shared. Cleared when large; only the speed depends on the cache.
         private static readonly ConcurrentDictionary<string, SharedRepackBasisSearchResult> SharedRepackBasisSearchCache = new();
@@ -8447,7 +8447,7 @@ namespace Editors.PackOptimizer.Core
                     {
                         if (TryPackSharedRepackRotatedCandidate(
                                 assignment.Select(index => charts[index]).ToList(), cell, basisWidth, basisHeight, Trim,
-                                width, height, CutBytes, allowRects, allowMasks) is not { } turned)
+                                slotExponents, canvasAllowed == null, width, height, CutBytes, allowRects, allowMasks) is not { } turned)
                             return;
                         width = turned.Width;
                         height = turned.Height;
