@@ -36,9 +36,16 @@ namespace Shared.Core.PackFiles.Utility
         private static readonly ILogger Logger = Logging.Create<HeadlessPackFileLoader>();
         private readonly VanillaPackFilesCacheReader? _vanillaPackFilesCache;
         private readonly double _vanillaCacheFileLoadMs;
+        private readonly bool _deferCompressionInfo;
 
-        public HeadlessPackFileLoader(string? vanillaPackFilesCachePath = null)
+        /// <param name="deferCompressionInfo">
+        /// Leaves each compressed entry's header unread until the file is read, so parsed
+        /// entries report no <see cref="CompressionFormat"/> or uncompressed size. Only for
+        /// containers that are read and never saved.
+        /// </param>
+        public HeadlessPackFileLoader(string? vanillaPackFilesCachePath = null, bool deferCompressionInfo = false)
         {
+            _deferCompressionInfo = deferCompressionInfo;
             if (string.IsNullOrWhiteSpace(vanillaPackFilesCachePath) == false)
             {
                 _vanillaPackFilesCache = new VanillaPackFilesCacheReader(vanillaPackFilesCachePath);
@@ -271,7 +278,7 @@ namespace Shared.Core.PackFiles.Utility
             return null;
         }
 
-        private static PackLoadDetails ParsePack(PackLoadRequest request)
+        private PackLoadDetails ParsePack(PackLoadRequest request)
         {
             var (fullPath, _, isCaPackFile, pathSetupMs, totalStopwatch) = request;
             totalStopwatch.Restart();
@@ -291,7 +298,8 @@ namespace Shared.Core.PackFiles.Utility
 
                     skippedWemCount++;
                     return false;
-                });
+                },
+                _deferCompressionInfo);
             diskParseStopwatch.Stop();
 
             container.Header.FileCount = (uint)container.GetFileCount();

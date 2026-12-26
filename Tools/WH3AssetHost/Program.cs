@@ -290,7 +290,7 @@ internal sealed class HeadlessExportRuntime : IAssetHostRuntime
         var phaseStopwatch = Stopwatch.StartNew();
 
         var eventHub = new NoOpGlobalEventHub();
-        var loader = new HeadlessPackFileLoader(vanillaPackFilesCachePath);
+        var loader = new HeadlessPackFileLoader(vanillaPackFilesCachePath, deferCompressionInfo: true);
         var loadedPacks = loader.LoadOrderedWithMetadata(packPaths);
         phaseStopwatch.Stop();
         var packLoadMs = phaseStopwatch.ElapsedMilliseconds;
