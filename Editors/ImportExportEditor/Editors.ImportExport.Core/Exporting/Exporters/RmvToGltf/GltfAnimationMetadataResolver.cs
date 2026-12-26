@@ -246,6 +246,9 @@ public sealed class GltfAnimationMetadataContextResolver : IGltfAnimationContext
     /// </summary>
     public void BuildIndex() => GetIndex();
 
+    /// <summary>Anim packs the last index build had to parse.</summary>
+    internal int ParsedAnimPackCount { get; private set; }
+
     /// <summary>The default-animation slots for a skeleton, in anim pack, fragment and entry order.</summary>
     internal IReadOnlyList<GltfAnimationDefaultEntry> GetDefaultEntries(string skeletonName)
     {
@@ -253,7 +256,7 @@ public sealed class GltfAnimationMetadataContextResolver : IGltfAnimationContext
         return _defaultEntriesBySkeleton!.TryGetValue(skeletonName, out var entries) ? entries : [];
     }
 
-    private List<FragmentEntryContext> GetCandidateContexts(string animationPath)
+    internal List<FragmentEntryContext> GetCandidateContexts(string animationPath)
     {
         var contexts = GetIndex();
         var candidates = new List<FragmentEntryContext>();
@@ -272,7 +275,15 @@ public sealed class GltfAnimationMetadataContextResolver : IGltfAnimationContext
         }
 
         if (contexts.TryGetValue(animationPath, out var uncachedCandidates))
+        {
+            var mixed = candidates.Count != 0;
             candidates.AddRange(uncachedCandidates);
+            // Ties are broken by order, which must not depend on what was cached.
+            if (mixed)
+                candidates = candidates
+                    .OrderBy(x => GetPackPrecedence(x.SourceContainer, _packPrecedenceByContainer!))
+                    .ToList();
+        }
 
         return candidates;
     }
@@ -290,6 +301,7 @@ public sealed class GltfAnimationMetadataContextResolver : IGltfAnimationContext
             var fragmentCount = 0;
             var entryCount = 0;
             var cachedVanillaPackCount = 0;
+            var cachedModPackCount = 0;
             var parsedVanillaAnimPackCount = 0;
             var parsedUncachedAnimPackCount = 0;
             var cachedPackIndexes = new List<CachedPackMetadataIndex>();
@@ -335,7 +347,10 @@ public sealed class GltfAnimationMetadataContextResolver : IGltfAnimationContext
                     defaultEntries.AddRange(cachedIndex.DefaultEntries);
                     fragmentCount += cachedIndex.FragmentCount;
                     entryCount += cachedIndex.EntryCount;
-                    cachedVanillaPackCount++;
+                    if (_cache!.IsVanilla(container))
+                        cachedVanillaPackCount++;
+                    else
+                        cachedModPackCount++;
                     continue;
                 }
 
@@ -343,10 +358,12 @@ public sealed class GltfAnimationMetadataContextResolver : IGltfAnimationContext
                     ? new List<GltfAnimationMetadataLookupCache.CachedFragment>()
                     : null;
                 var firstDefaultEntry = defaultEntries.Count;
+                var isVanilla = _cache?.IsVanilla(container) == true;
+                var allPacksRead = true;
 
                 foreach (var animPack in pair.Value)
                 {
-                    ParseAnimPack(
+                    allPacksRead &= ParseAnimPack(
                         animPack,
                         container,
                         index,
@@ -355,13 +372,14 @@ public sealed class GltfAnimationMetadataContextResolver : IGltfAnimationContext
                         ref fragmentCount,
                         ref entryCount);
 
-                    if (cacheFragments != null)
+                    if (isVanilla)
                         parsedVanillaAnimPackCount++;
                     else
                         parsedUncachedAnimPackCount++;
                 }
 
-                if (cacheFragments != null)
+                // A read error may pass, so its result is not kept.
+                if (cacheFragments != null && allPacksRead)
                     _cache!.Save(container, cacheFragments, defaultEntries.Skip(firstDefaultEntry).ToList());
             }
 
@@ -388,13 +406,14 @@ public sealed class GltfAnimationMetadataContextResolver : IGltfAnimationContext
 
             stopwatch.Stop();
             Logger.Here().Information(
-                "GLTF animation metadata index built in {ElapsedMs:F1}ms: animPacks={AnimPackCount}, fragments={FragmentCount}, entries={EntryCount}, uniqueAnimations={AnimationCount}, cachedVanillaPacks={CachedVanillaPackCount}, parsedVanillaAnimPacks={ParsedVanillaAnimPackCount}, parsedUncachedAnimPacks={ParsedUncachedAnimPackCount}",
+                "GLTF animation metadata index built in {ElapsedMs:F1}ms: animPacks={AnimPackCount}, fragments={FragmentCount}, entries={EntryCount}, uniqueAnimations={AnimationCount}, cachedVanillaPacks={CachedVanillaPackCount}, cachedModPacks={CachedModPackCount}, parsedVanillaAnimPacks={ParsedVanillaAnimPackCount}, parsedUncachedAnimPacks={ParsedUncachedAnimPackCount}",
                 stopwatch.Elapsed.TotalMilliseconds,
                 animPacks.Count,
                 fragmentCount,
                 entryCount,
                 uniqueAnimations.Count,
                 cachedVanillaPackCount,
+                cachedModPackCount,
                 parsedVanillaAnimPackCount,
                 parsedUncachedAnimPackCount);
 
@@ -407,6 +426,7 @@ public sealed class GltfAnimationMetadataContextResolver : IGltfAnimationContext
                 skeletonEntries.Add(entry);
             }
 
+            ParsedAnimPackCount = parsedVanillaAnimPackCount + parsedUncachedAnimPackCount;
             _defaultEntriesBySkeleton = defaultEntriesBySkeleton;
             _cachedPackIndexes = cachedPackIndexes;
             _packPrecedenceByContainer = packPrecedenceByContainer;
@@ -436,7 +456,8 @@ public sealed class GltfAnimationMetadataContextResolver : IGltfAnimationContext
         }
     }
 
-    private void ParseAnimPack(
+    /// <returns>False if the anim pack could not be read from disk.</returns>
+    private bool ParseAnimPack(
         PackFile animPack,
         IPackFileContainer? sourceContainer,
         Dictionary<string, List<FragmentEntryContext>> index,
@@ -527,7 +548,10 @@ public sealed class GltfAnimationMetadataContextResolver : IGltfAnimationContext
         {
             Logger.Here().Warning(
                 $"Unable to index animation metadata from '{_packFileService.GetFullPath(animPack)}': {exception.Message}");
+            return exception is not (IOException or UnauthorizedAccessException);
         }
+
+        return true;
     }
 
     private static void AddContext(

@@ -323,6 +323,7 @@ internal sealed class HeadlessExportRuntime : IAssetHostRuntime
                 loadedPacks.Select(x => x.Container).ToHashSet()));
         var animationMetadataCacheOptions = new GltfAnimationMetadataLookupCacheOptions(
             GetAnimationMetadataCacheDirectory(),
+            loadedPacks.Select(x => x.Container).ToHashSet(),
             metadataCacheableVanillaContainers);
         var animationMetadataResolver = new GltfAnimationMetadataContextResolver(
             packFileService,

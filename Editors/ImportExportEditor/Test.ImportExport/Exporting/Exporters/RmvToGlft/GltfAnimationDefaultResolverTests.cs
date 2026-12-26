@@ -66,7 +66,7 @@ public class GltfAnimationDefaultResolverTests
             .Resolve(Skeleton, available)!;
         Assert.That(defaults.Ground!.Path, Does.Contain("a_idle2"), "the first pack wins a tie");
         Assert.That(defaults.Flying!.Path, Does.Contain("m_fly1"));
-        Assert.That(File.Exists(Path.Combine(_root, "cache", "animation-metadata-index.bin")), Is.True);
+        Assert.That(File.Exists(Path.Combine(_root, "cache", "animation-metadata-index-v5.bin")), Is.True);
     }
 
     private IPackFileContainer CreateContainer(

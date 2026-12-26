@@ -6,21 +6,32 @@ using ZstdSharp;
 
 namespace Editors.ImportExport.Exporting.Exporters.RmvToGltf;
 
+/// <summary>
+/// Persists the animation pack contents of the given containers. Entries are
+/// validated per pack (path, and size and time of the file or its link target).
+/// Packs outside the current set are kept while unchanged, up to a limit, so
+/// switching mod lists does not parse them again.
+/// </summary>
 public sealed class GltfAnimationMetadataLookupCacheOptions
 {
     public GltfAnimationMetadataLookupCacheOptions(
         string cacheDirectory,
-        IReadOnlySet<IPackFileContainer> cacheableContainers)
+        IReadOnlySet<IPackFileContainer> cacheableContainers,
+        IReadOnlySet<IPackFileContainer>? vanillaContainers = null)
     {
         if (string.IsNullOrWhiteSpace(cacheDirectory))
             throw new ArgumentException("A cache directory is required.", nameof(cacheDirectory));
 
         CacheDirectory = Path.GetFullPath(cacheDirectory);
         CacheableContainers = cacheableContainers ?? throw new ArgumentNullException(nameof(cacheableContainers));
+        VanillaContainers = vanillaContainers ?? new HashSet<IPackFileContainer>();
     }
 
     public string CacheDirectory { get; }
     public IReadOnlySet<IPackFileContainer> CacheableContainers { get; }
+
+    /// <summary>Only separates vanilla from mod packs in the index log.</summary>
+    public IReadOnlySet<IPackFileContainer> VanillaContainers { get; }
 }
 
 internal sealed record GltfAnimationMetadataCachedContext(
@@ -34,9 +45,11 @@ internal sealed class GltfAnimationMetadataLookupCache
 {
     private const uint CacheMagic = 0x434D4147; // GAMC
     private const uint PayloadMagic = 0x58444D47; // GMDX
-    private const int CurrentSchemaVersion = 4;
+    private const int CurrentSchemaVersion = 5;
     private const int CurrentPayloadVersion = 1;
-    private const string CacheFileName = "animation-metadata-index.bin";
+    // Named by schema, so hosts of different builds do not invalidate each other's file.
+    private static readonly string CacheFileName = $"animation-metadata-index-v{CurrentSchemaVersion}.bin";
+    internal const int MaxRetainedPacks = 256;
     private const string LegacyCacheFileName = "animation-metadata-index.br";
 
     private const int MaxPackCount = 10_000;
@@ -52,23 +65,34 @@ internal sealed class GltfAnimationMetadataLookupCache
     private readonly object _sync = new();
     private readonly Dictionary<string, CachedPackEnvelope> _packsByPath = new(StringComparer.OrdinalIgnoreCase);
 
+    private readonly Dictionary<IPackFileContainer, PackStamp> _loadedStamps = new(ReferenceEqualityComparer.Instance);
     private bool _isLoaded;
     private bool _isDirty;
 
     public GltfAnimationMetadataLookupCache(GltfAnimationMetadataLookupCacheOptions options)
     {
         _options = options;
+        // Taken now, next to when the packs were loaded, so that a pack replaced
+        // later is not stored under the new file's size and time.
+        foreach (var container in options.CacheableContainers)
+        {
+            if (TryReadPackStamp(container.SystemFilePath, out var stamp))
+                _loadedStamps[container] = stamp;
+        }
     }
 
     public bool IsCacheable(IPackFileContainer container)
         => _options.CacheableContainers.Contains(container);
+
+    public bool IsVanilla(IPackFileContainer container)
+        => _options.VanillaContainers.Contains(container);
 
     public CachedPackIndex? TryLoad(IPackFileContainer container)
     {
         if (!IsCacheable(container))
             return null;
 
-        if (!TryGetPackStamp(container, out var packStamp))
+        if (!_loadedStamps.TryGetValue(container, out var packStamp))
         {
             _logger.Here().Debug(
                 "GLTF animation metadata cache SKIP for [{ContainerName}]: pack metadata is unavailable",
@@ -103,6 +127,14 @@ internal sealed class GltfAnimationMetadataLookupCache
                 _isDirty = true;
                 LogMiss(container, "pack last-write time changed");
                 return null;
+            }
+
+            // Only decides what pruning drops first, so it is not worth a rewrite per start.
+            var now = DateTime.UtcNow.Ticks;
+            if (now - cachedPack.LastUsedUtcTicks > TimeSpan.TicksPerDay)
+            {
+                cachedPack.LastUsedUtcTicks = now;
+                _isDirty = true;
             }
 
             if (cachedPack.ParsedIndex != null)
@@ -177,8 +209,9 @@ internal sealed class GltfAnimationMetadataLookupCache
         IReadOnlyList<CachedFragment> fragments,
         IReadOnlyList<GltfAnimationDefaultEntry> defaultEntries)
     {
-        if (!IsCacheable(container)
-            || !TryGetPackStamp(container, out var packStamp))
+        if (!_loadedStamps.TryGetValue(container, out var packStamp)
+            || !TryReadPackStamp(container.SystemFilePath, out var currentStamp)
+            || currentStamp != packStamp)
             return;
 
         EnsureLoaded();
@@ -197,6 +230,7 @@ internal sealed class GltfAnimationMetadataLookupCache
             PackPath = packStamp.PackPath,
             Length = packStamp.Length,
             LastWriteTimeUtcTicks = packStamp.LastWriteTimeUtcTicks,
+            LastUsedUtcTicks = DateTime.UtcNow.Ticks,
             UncompressedLength = binaryBytes,
             CompressedPayload = compressedPayload,
             CompressedLength = compressedLength
@@ -256,6 +290,7 @@ internal sealed class GltfAnimationMetadataLookupCache
                         writer.Write(pack.PackPath);
                         writer.Write(pack.Length);
                         writer.Write(pack.LastWriteTimeUtcTicks);
+                        writer.Write(pack.LastUsedUtcTicks);
                         writer.Write(pack.UncompressedLength);
                         writer.Write(pack.CompressedLength);
                         writer.Write(pack.CompressedPayload, 0, pack.CompressedLength);
@@ -343,6 +378,7 @@ internal sealed class GltfAnimationMetadataLookupCache
                     var packPath = Path.GetFullPath(reader.ReadString());
                     var length = reader.ReadInt64();
                     var lastWriteTicks = reader.ReadInt64();
+                    var lastUsedTicks = reader.ReadInt64();
                     var uncompressedLength = reader.ReadInt32();
                     var compressedLength = reader.ReadInt32();
 
@@ -360,6 +396,7 @@ internal sealed class GltfAnimationMetadataLookupCache
                         PackPath = packPath,
                         Length = length,
                         LastWriteTimeUtcTicks = lastWriteTicks,
+                        LastUsedUtcTicks = lastUsedTicks,
                         UncompressedLength = uncompressedLength,
                         CompressedPayload = compressedPayload,
                         CompressedLength = compressedLength
@@ -369,15 +406,17 @@ internal sealed class GltfAnimationMetadataLookupCache
                 if (fileStream.Position != fileStream.Length)
                     throw new InvalidDataException("Animation metadata cache had trailing bytes.");
 
-                var currentPackPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                foreach (var container in _options.CacheableContainers)
-                {
-                    if (TryGetPackStamp(container, out var currentStamp))
-                        currentPackPaths.Add(currentStamp.PackPath);
-                }
-
-                var stalePaths = _packsByPath.Keys
-                    .Where(path => !currentPackPaths.Contains(path))
+                var currentPackPaths = _loadedStamps.Values
+                    .Select(stamp => stamp.PackPath)
+                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                var otherPacks = _packsByPath.Values
+                    .Where(pack => !currentPackPaths.Contains(pack.PackPath))
+                    .ToLookup(IsUnchanged);
+                var stalePaths = otherPacks[false]
+                    .Concat(otherPacks[true]
+                        .OrderByDescending(pack => pack.LastUsedUtcTicks)
+                        .Skip(MaxRetainedPacks))
+                    .Select(pack => pack.PackPath)
                     .ToList();
                 foreach (var stalePath in stalePaths)
                     _packsByPath.Remove(stalePath);
@@ -410,7 +449,7 @@ internal sealed class GltfAnimationMetadataLookupCache
     {
         var animationIds = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         var animationPaths = new List<string>();
-        var metadataIds = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var metadataIds = new Dictionary<string, int>(StringComparer.Ordinal);
         var metadataPaths = new List<string>();
         var contexts = new List<ContextBuildRecord>();
 
@@ -428,8 +467,9 @@ internal sealed class GltfAnimationMetadataLookupCache
                     animationPaths.Add(entry.AnimationPath);
                 }
 
+                // Empty and differently cased paths are kept as parsed.
                 var metadataId = -1;
-                if (!string.IsNullOrWhiteSpace(entry.MetaPath))
+                if (entry.MetaPath != null)
                 {
                     if (!metadataIds.TryGetValue(entry.MetaPath, out metadataId))
                     {
@@ -565,22 +605,31 @@ internal sealed class GltfAnimationMetadataLookupCache
     private static string? ReadNullableString(BinaryReader reader)
         => reader.ReadBoolean() ? reader.ReadString() : null;
 
-    private static bool TryGetPackStamp(IPackFileContainer container, out PackStamp stamp)
+    private static bool IsUnchanged(CachedPackEnvelope pack)
+        => TryReadPackStamp(pack.PackPath, out var stamp)
+            && stamp.Length == pack.Length
+            && stamp.LastWriteTimeUtcTicks == pack.LastWriteTimeUtcTicks;
+
+    private static bool TryReadPackStamp(string? packPath, out PackStamp stamp)
     {
         stamp = default;
-        if (string.IsNullOrWhiteSpace(container.SystemFilePath))
+        if (string.IsNullOrWhiteSpace(packPath))
             return false;
 
         try
         {
-            var fileInfo = new FileInfo(container.SystemFilePath);
-            if (!fileInfo.Exists)
+            var fileInfo = new FileInfo(packPath);
+            // A symlink reports its own size and time, not those of the pack it points at.
+            var target = fileInfo.LinkTarget == null
+                ? fileInfo
+                : fileInfo.ResolveLinkTarget(returnFinalTarget: true) as FileInfo;
+            if (target is not { Exists: true })
                 return false;
 
             stamp = new PackStamp(
                 Path.GetFullPath(fileInfo.FullName),
-                fileInfo.Length,
-                fileInfo.LastWriteTimeUtc.Ticks);
+                target.Length,
+                target.LastWriteTimeUtc.Ticks);
             return true;
         }
         catch
@@ -608,6 +657,7 @@ internal sealed class GltfAnimationMetadataLookupCache
         public string PackPath { get; set; } = string.Empty;
         public long Length { get; set; }
         public long LastWriteTimeUtcTicks { get; set; }
+        public long LastUsedUtcTicks { get; set; }
         public int UncompressedLength { get; set; }
         public byte[] CompressedPayload { get; set; } = [];
         public int CompressedLength { get; set; }
