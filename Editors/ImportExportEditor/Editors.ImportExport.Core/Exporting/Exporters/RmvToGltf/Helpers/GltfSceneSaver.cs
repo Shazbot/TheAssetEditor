@@ -138,6 +138,9 @@ public sealed class HeadlessGltfSceneSaver : IGltfSceneSaver
         inPlacePrepareStopwatch.Stop();
 
         context.ImageWriting = ResourceWriteMode.SatelliteFile;
+        // Strict validation is 20-45% of an export and changes no bytes. The scene is
+        // built by our own exporter, so a preview does not pay for re-checking it.
+        context.Validation = SharpGLTF.Validation.ValidationMode.Skip;
         if (externalizePreviewImages)
         {
             context.ImageWriteCallback = (_, assetName, image) =>

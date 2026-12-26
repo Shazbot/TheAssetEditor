@@ -63,6 +63,7 @@ public sealed class GltfAnimationMetadataContextResolver : IGltfAnimationContext
     private Dictionary<string, List<FragmentEntryContext>>? _contextsByAnimation;
     private List<CachedPackMetadataIndex>? _cachedPackIndexes;
     private Dictionary<IPackFileContainer, int>? _packPrecedenceByContainer;
+    private Dictionary<string, List<GltfAnimationDefaultEntry>>? _defaultEntriesBySkeleton;
 
     public GltfAnimationMetadataContextResolver(
         IHeadlessPackFileService packFileService,
@@ -239,6 +240,19 @@ public sealed class GltfAnimationMetadataContextResolver : IGltfAnimationContext
         return separator < 0 ? normalized : normalized[(separator + 1)..];
     }
 
+    /// <summary>
+    /// Builds the index now. Safe to call from a background thread: later callers
+    /// wait for it, and a failed build is retried by the next caller.
+    /// </summary>
+    public void BuildIndex() => GetIndex();
+
+    /// <summary>The default-animation slots for a skeleton, in anim pack, fragment and entry order.</summary>
+    internal IReadOnlyList<GltfAnimationDefaultEntry> GetDefaultEntries(string skeletonName)
+    {
+        GetIndex();
+        return _defaultEntriesBySkeleton!.TryGetValue(skeletonName, out var entries) ? entries : [];
+    }
+
     private List<FragmentEntryContext> GetCandidateContexts(string animationPath)
     {
         var contexts = GetIndex();
@@ -307,6 +321,10 @@ public sealed class GltfAnimationMetadataContextResolver : IGltfAnimationContext
                 containerAnimPacks.Add(animPack);
             }
 
+            // GetAllAnimPacks lists one container after another, so concatenating per
+            // container keeps its order. Files of loaded containers are never unowned.
+            var defaultEntries = new List<GltfAnimationDefaultEntry>();
+
             foreach (var pair in animPacksByContainer)
             {
                 var container = pair.Key;
@@ -314,6 +332,7 @@ public sealed class GltfAnimationMetadataContextResolver : IGltfAnimationContext
                 if (cachedIndex != null)
                 {
                     cachedPackIndexes.Add(new CachedPackMetadataIndex(container, cachedIndex));
+                    defaultEntries.AddRange(cachedIndex.DefaultEntries);
                     fragmentCount += cachedIndex.FragmentCount;
                     entryCount += cachedIndex.EntryCount;
                     cachedVanillaPackCount++;
@@ -323,6 +342,7 @@ public sealed class GltfAnimationMetadataContextResolver : IGltfAnimationContext
                 var cacheFragments = _cache?.IsCacheable(container) == true
                     ? new List<GltfAnimationMetadataLookupCache.CachedFragment>()
                     : null;
+                var firstDefaultEntry = defaultEntries.Count;
 
                 foreach (var animPack in pair.Value)
                 {
@@ -331,6 +351,7 @@ public sealed class GltfAnimationMetadataContextResolver : IGltfAnimationContext
                         container,
                         index,
                         cacheFragments,
+                        defaultEntries,
                         ref fragmentCount,
                         ref entryCount);
 
@@ -341,7 +362,7 @@ public sealed class GltfAnimationMetadataContextResolver : IGltfAnimationContext
                 }
 
                 if (cacheFragments != null)
-                    _cache!.Save(container, cacheFragments);
+                    _cache!.Save(container, cacheFragments, defaultEntries.Skip(firstDefaultEntry).ToList());
             }
 
             foreach (var animPack in unownedAnimPacks)
@@ -351,6 +372,7 @@ public sealed class GltfAnimationMetadataContextResolver : IGltfAnimationContext
                     null,
                     index,
                     null,
+                    defaultEntries,
                     ref fragmentCount,
                     ref entryCount);
                 parsedUncachedAnimPackCount++;
@@ -376,10 +398,41 @@ public sealed class GltfAnimationMetadataContextResolver : IGltfAnimationContext
                 parsedVanillaAnimPackCount,
                 parsedUncachedAnimPackCount);
 
+            var defaultEntriesBySkeleton = new Dictionary<string, List<GltfAnimationDefaultEntry>>(
+                StringComparer.OrdinalIgnoreCase);
+            foreach (var entry in defaultEntries)
+            {
+                if (!defaultEntriesBySkeleton.TryGetValue(entry.SkeletonName, out var skeletonEntries))
+                    defaultEntriesBySkeleton.Add(entry.SkeletonName, skeletonEntries = []);
+                skeletonEntries.Add(entry);
+            }
+
+            _defaultEntriesBySkeleton = defaultEntriesBySkeleton;
             _cachedPackIndexes = cachedPackIndexes;
             _packPrecedenceByContainer = packPrecedenceByContainer;
             _contextsByAnimation = index;
             return index;
+        }
+    }
+
+    private static void AddDefaultEntries(
+        IReadOnlyList<IAnimationBinGenericFormat> fragments,
+        List<GltfAnimationDefaultEntry> defaultEntries)
+    {
+        foreach (var fragment in fragments)
+        {
+            if (fragment.SkeletonName == null)
+                continue;
+
+            foreach (var entry in fragment.Entries)
+            {
+                if (string.IsNullOrWhiteSpace(entry.AnimationFile)
+                    || entry.SlotName == null
+                    || !GltfAnimationDefaultResolver.IsDefaultSlot(entry.SlotName))
+                    continue;
+
+                defaultEntries.Add(new GltfAnimationDefaultEntry(fragment.SkeletonName, entry.SlotName, entry.AnimationFile));
+            }
         }
     }
 
@@ -388,13 +441,18 @@ public sealed class GltfAnimationMetadataContextResolver : IGltfAnimationContext
         IPackFileContainer? sourceContainer,
         Dictionary<string, List<FragmentEntryContext>> index,
         List<GltfAnimationMetadataLookupCache.CachedFragment>? cacheFragments,
+        List<GltfAnimationDefaultEntry> defaultEntries,
         ref int fragmentCount,
         ref int entryCount)
     {
         try
         {
             var database = AnimationPackSerializer.Load(animPack, _packFileService);
-            foreach (var fragment in database.GetGenericAnimationSets())
+            var fragments = database.GetGenericAnimationSets();
+            // Collected before the metadata below, so a failure there does not
+            // change the defaults.
+            AddDefaultEntries(fragments, defaultEntries);
+            foreach (var fragment in fragments)
             {
                 fragmentCount++;
                 var entries = fragment.Entries;

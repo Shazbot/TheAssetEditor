@@ -1,8 +1,7 @@
-using Shared.Core.PackFiles;
-using Shared.Core.PackFiles.Utility;
-using Shared.GameFormats.AnimationPack;
-
 namespace Editors.ImportExport.Exporting.Exporters.RmvToGltf;
+
+/// <summary>A battle-bin slot that can supply a default animation, in anim pack order.</summary>
+internal sealed record GltfAnimationDefaultEntry(string SkeletonName, string SlotName, string AnimationFile);
 
 /// <summary>
 /// Selects the neutral standing animation from WH3 battle-bin semantics. The
@@ -11,38 +10,41 @@ namespace Editors.ImportExport.Exporting.Exporters.RmvToGltf;
 /// </summary>
 public sealed class GltfAnimationDefaultResolver : IGltfAnimationDefaultResolver
 {
-    private readonly IHeadlessPackFileService _packFileService;
+    private static readonly (string IdlePrefix, string StandSlot)[] Stances =
+    [
+        ("STAND_IDLE_", "STAND"),
+        ("RIDER_STAND_IDLE_", "RIDER_STAND"),
+        ("FLY_IDLE_", "FLY_STAND"),
+        ("RIDER_FLY_IDLE_", "RIDER_FLY_STAND")
+    ];
 
-    public GltfAnimationDefaultResolver(IHeadlessPackFileService packFileService)
+    private readonly GltfAnimationMetadataContextResolver _metadataResolver;
+
+    /// <summary>
+    /// The entries come from the metadata index, so the anim packs are parsed
+    /// once per loaded pack set and not on every catalog request.
+    /// </summary>
+    public GltfAnimationDefaultResolver(GltfAnimationMetadataContextResolver metadataResolver)
     {
-        _packFileService = packFileService;
+        _metadataResolver = metadataResolver;
     }
+
+    internal static bool IsDefaultSlot(string slotName)
+        => Stances.Any(stance => IsStanceSlot(slotName, stance.IdlePrefix, stance.StandSlot));
+
+    private static bool IsStanceSlot(string slotName, string idlePrefix, string standSlot)
+        => slotName.StartsWith(idlePrefix, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(slotName, standSlot, StringComparison.OrdinalIgnoreCase);
 
     public GltfAnimationDefaults? Resolve(string skeletonName, IReadOnlySet<string> availableAnimationPaths)
     {
-        var entries = new List<AnimationBinEntryGenericFormat>();
-        foreach (var animationPack in PackFileServiceUtility.GetAllAnimPacks(_packFileService))
-        {
-            try
-            {
-                var database = AnimationPackSerializer.Load(animationPack, _packFileService);
-                foreach (var fragment in database
-                    .GetGenericAnimationSets()
-                    .Where(fragment => string.Equals(fragment.SkeletonName, skeletonName, StringComparison.OrdinalIgnoreCase)))
-                    entries.AddRange(fragment.Entries);
-            }
-            catch
-            {
-                // A malformed or unsupported animation pack should not make the
-                // otherwise usable animation catalog fail.
-            }
-        }
+        var entries = _metadataResolver.GetDefaultEntries(skeletonName);
 
         var defaults = new GltfAnimationDefaults(
-            Select(entries, availableAnimationPaths, "STAND_IDLE_", "STAND"),
-            Select(entries, availableAnimationPaths, "RIDER_STAND_IDLE_", "RIDER_STAND"),
-            Select(entries, availableAnimationPaths, "FLY_IDLE_", "FLY_STAND"),
-            Select(entries, availableAnimationPaths, "RIDER_FLY_IDLE_", "RIDER_FLY_STAND"));
+            Select(entries, availableAnimationPaths, Stances[0].IdlePrefix, Stances[0].StandSlot),
+            Select(entries, availableAnimationPaths, Stances[1].IdlePrefix, Stances[1].StandSlot),
+            Select(entries, availableAnimationPaths, Stances[2].IdlePrefix, Stances[2].StandSlot),
+            Select(entries, availableAnimationPaths, Stances[3].IdlePrefix, Stances[3].StandSlot));
 
         return defaults.Ground == null
             && defaults.Rider == null
@@ -53,7 +55,7 @@ public sealed class GltfAnimationDefaultResolver : IGltfAnimationDefaultResolver
     }
 
     private static GltfAnimationDefault? Select(
-        IEnumerable<AnimationBinEntryGenericFormat> entries,
+        IEnumerable<GltfAnimationDefaultEntry> entries,
         IReadOnlySet<string> availableAnimationPaths,
         string idlePrefix,
         string standSlot)
@@ -61,8 +63,7 @@ public sealed class GltfAnimationDefaultResolver : IGltfAnimationDefaultResolver
         var candidates = entries
             .Where(entry => string.IsNullOrWhiteSpace(entry.AnimationFile) == false)
             .Where(entry => availableAnimationPaths.Contains(NormalizePath(entry.AnimationFile)))
-            .Where(entry => entry.SlotName.StartsWith(idlePrefix, StringComparison.OrdinalIgnoreCase)
-                || string.Equals(entry.SlotName, standSlot, StringComparison.OrdinalIgnoreCase))
+            .Where(entry => IsStanceSlot(entry.SlotName, idlePrefix, standSlot))
             .ToList();
 
         var preferred = candidates

@@ -10,8 +10,10 @@ namespace GameWorld.Core.Services;
 
 /// <summary>
 /// Enables the headless host to persist animation-header results for a known
-/// set of vanilla pack containers. The on-disk cache is one Brotli-compressed
-/// document, while validation and invalidation remain per pack.
+/// set of pack containers. The on-disk cache is one Brotli-compressed document,
+/// while validation and invalidation remain per pack (path, size and time).
+/// Packs outside the current set are kept while unchanged, up to a limit, so
+/// switching mod lists does not index them again.
 /// </summary>
 public sealed class SkeletonAnimationLookupCacheOptions
 {
@@ -34,6 +36,7 @@ internal sealed class SkeletonAnimationLookupCache
 {
     private const int CurrentSchemaVersion = 2;
     private const string CacheFileName = "animation-index.br";
+    internal const int MaxRetainedPacks = 256;
 
     private readonly ILogger _logger = Logging.Create<SkeletonAnimationLookupCache>();
     private readonly SkeletonAnimationLookupCacheOptions _options;
@@ -98,6 +101,14 @@ internal sealed class SkeletonAnimationLookupCache
                 LogMiss(container, "pack last-write time changed");
                 return null;
             }
+
+            // Only decides what pruning drops first, so it is not worth a rewrite per start.
+            var now = DateTime.UtcNow.Ticks;
+            if (now - cachedPack.LastUsedUtcTicks > TimeSpan.TicksPerDay)
+            {
+                cachedPack.LastUsedUtcTicks = now;
+                _isDirty = true;
+            }
         }
 
         var animationsBySkeletonName = new Dictionary<string, List<AnimationReference>>(
@@ -149,6 +160,7 @@ internal sealed class SkeletonAnimationLookupCache
             PackPath = packStamp.PackPath,
             Length = packStamp.Length,
             LastWriteTimeUtcTicks = packStamp.LastWriteTimeUtcTicks,
+            LastUsedUtcTicks = DateTime.UtcNow.Ticks,
             SkeletonFileNames = discovered.SkeletonFileNames
                 .Where(path => string.IsNullOrWhiteSpace(path) == false)
                 .Distinct(StringComparer.OrdinalIgnoreCase)
@@ -310,8 +322,17 @@ internal sealed class SkeletonAnimationLookupCache
                         currentPackPaths.Add(currentStamp.PackPath);
                 }
 
-                var stalePaths = _packsByPath.Keys
-                    .Where(path => !currentPackPaths.Contains(path))
+                var otherPacks = _packsByPath
+                    .Where(pair => !currentPackPaths.Contains(pair.Key))
+                    .ToList();
+                var stalePaths = otherPacks
+                    .Where(pair => !IsUnchanged(pair.Key, pair.Value))
+                    .Select(pair => pair.Key)
+                    .Concat(otherPacks
+                        .Where(pair => IsUnchanged(pair.Key, pair.Value))
+                        .OrderByDescending(pair => pair.Value.LastUsedUtcTicks)
+                        .Skip(MaxRetainedPacks)
+                        .Select(pair => pair.Key))
                     .ToList();
                 foreach (var stalePath in stalePaths)
                     _packsByPath.Remove(stalePath);
@@ -335,6 +356,14 @@ internal sealed class SkeletonAnimationLookupCache
                     exception.Message);
             }
         }
+    }
+
+    private static bool IsUnchanged(string packPath, CachedPack pack)
+    {
+        var file = new FileInfo(packPath);
+        return file.Exists
+            && file.Length == pack.Length
+            && file.LastWriteTimeUtc.Ticks == pack.LastWriteTimeUtcTicks;
     }
 
     private void LogMiss(IPackFileContainer container, string reason)
@@ -388,6 +417,7 @@ internal sealed class SkeletonAnimationLookupCache
         public string PackPath { get; set; } = string.Empty;
         public long Length { get; set; }
         public long LastWriteTimeUtcTicks { get; set; }
+        public long LastUsedUtcTicks { get; set; }
         public List<string> SkeletonFileNames { get; set; } = [];
         public List<CachedAnimation> Animations { get; set; } = [];
     }

@@ -280,10 +280,7 @@ namespace GameWorld.Core.Services
                 
                 foreach (var file in group)
                 {
-                    var bytes = file.DataSource.ReadData(stream);
-                    if (bytes.Length > 100)
-                        Array.Resize(ref bytes, 100);
-
+                    var bytes = ReadAnimationHeader(file.DataSource, stream);
                     FileDiscovered(bytes, packFileContainer, file.FullPath, skeletonFileNameList, animationList);
                 }
             });
@@ -324,6 +321,28 @@ namespace GameWorld.Core.Services
             var result = (skeletonFileNameList.ToList(), resultAnimations);
             _animationIndexCache?.Save(packFileContainer, result);
             return result;
+        }
+
+        /// <summary>
+        /// The start of the file, which holds the skeleton name. An encrypted or
+        /// compressed entry has to be read whole to get at it.
+        /// </summary>
+        private static byte[] ReadAnimationHeader(PackedFileSource source, Stream stream)
+        {
+            const int headerSize = 100;
+            byte[] bytes;
+            if (source.IsCompressed || source.IsEncrypted)
+            {
+                bytes = source.ReadData(stream);
+                if (bytes.Length > headerSize)
+                    Array.Resize(ref bytes, headerSize);
+                return bytes;
+            }
+
+            bytes = new byte[Math.Min(source.Size, headerSize)];
+            stream.Seek(source.Offset, SeekOrigin.Begin);
+            stream.ReadExactly(bytes);
+            return bytes;
         }
 
         void FileDiscovered(

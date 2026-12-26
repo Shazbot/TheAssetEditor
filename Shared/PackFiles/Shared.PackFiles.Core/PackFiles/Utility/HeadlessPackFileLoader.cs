@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.ExceptionServices;
 using System.Text;
 using Shared.Core.PackFiles.Models;
 using Shared.Core.PackFiles.Models.Containers;
@@ -97,13 +98,8 @@ namespace Shared.Core.PackFiles.Utility
             var diskParseMs = 0.0;
             var slowestPacks = new List<PackLoadDetails>();
 
-            for (var index = 0; index < packFilePaths.Count; index++)
+            foreach (var details in LoadAll(packFilePaths, firstPackIsCaPack, normalizedPaths))
             {
-                var fullPath = Path.GetFullPath(packFilePaths[index]);
-                if (normalizedPaths.Add(fullPath) == false)
-                    throw new InvalidOperationException($"Pack file '{fullPath}' was supplied more than once.");
-
-                var details = LoadPackWithDetails(fullPath, firstPackIsCaPack && index == 0);
                 containers.Add(details.Result);
                 pathSetupMs += details.PathSetupMs;
                 cacheLookupMs += details.CacheLookupMs;
@@ -131,7 +127,7 @@ namespace Shared.Core.PackFiles.Utility
             var orderedLoadMs = totalStopwatch.Elapsed.TotalMilliseconds;
             var totalIncludingCacheFileMs = orderedLoadMs + _vanillaCacheFileLoadMs;
             Logger.Here().Information(
-                "Headless pack cold-start breakdown: totalIncludingCacheFile={TotalIncludingCacheFileMs:F1}ms, cacheFileLoad={CacheFileLoadMs:F1}ms, orderedLoad={OrderedLoadMs:F1}ms, pathSetup={PathSetupMs:F1}ms, cacheReadBuild={CacheLookupMs:F1}ms (metadataValidation={CacheMetadataValidationMs:F1}ms, containerSetup={CachedContainerSetupMs:F1}ms, lazyFileIndexBuild={CacheFileIndexBuildMs:F1}ms), diskParse={DiskParseMs:F1}ms, packs={PackCount}, cacheHits={CacheHits}, diskLoads={DiskLoads}, retainedCachedFiles={RetainedCachedFiles}, materializedCachedFilesAtStartup=0, skippedWemFiles={SkippedWemFiles}, allWemFastPathPacks={AllWemFastPathPacks}",
+                "Headless pack cold-start breakdown: totalIncludingCacheFile={TotalIncludingCacheFileMs:F1}ms, cacheFileLoad={CacheFileLoadMs:F1}ms, orderedLoad={OrderedLoadMs:F1}ms, pathSetup={PathSetupMs:F1}ms, cacheReadBuild={CacheLookupMs:F1}ms (metadataValidation={CacheMetadataValidationMs:F1}ms, containerSetup={CachedContainerSetupMs:F1}ms, lazyFileIndexBuild={CacheFileIndexBuildMs:F1}ms), diskParse={DiskParseMs:F1}ms (summed over parallel parses), packs={PackCount}, cacheHits={CacheHits}, diskLoads={DiskLoads}, retainedCachedFiles={RetainedCachedFiles}, materializedCachedFilesAtStartup=0, skippedWemFiles={SkippedWemFiles}, allWemFastPathPacks={AllWemFastPathPacks}",
                 totalIncludingCacheFileMs,
                 _vanillaCacheFileLoadMs,
                 orderedLoadMs,
@@ -165,7 +161,68 @@ namespace Shared.Core.PackFiles.Utility
                 .Select(x => x.Container)
                 .ToList();
 
+        /// <summary>
+        /// Serves what it can from the vanilla index, one pack at a time, and parses the
+        /// other packs in parallel. Results are in input order, and the error thrown is
+        /// the one a sequential load would have hit first.
+        /// </summary>
+        private PackLoadDetails[] LoadAll(
+            IReadOnlyList<string> packFilePaths,
+            bool firstPackIsCaPack,
+            HashSet<string> normalizedPaths)
+        {
+            var loaded = new PackLoadDetails[packFilePaths.Count];
+            var pending = new List<(int Index, PackLoadRequest Request)>();
+            ExceptionDispatchInfo? inputError = null;
+            for (var index = 0; index < packFilePaths.Count; index++)
+            {
+                try
+                {
+                    var fullPath = Path.GetFullPath(packFilePaths[index]);
+                    if (normalizedPaths.Add(fullPath) == false)
+                        throw new InvalidOperationException($"Pack file '{fullPath}' was supplied more than once.");
+
+                    var request = PrepareLoad(fullPath, firstPackIsCaPack && index == 0);
+                    if (TryLoadCached(request) is { } cached)
+                        loaded[index] = cached;
+                    else
+                        pending.Add((index, request));
+                }
+                catch (Exception exception)
+                {
+                    inputError = ExceptionDispatchInfo.Capture(exception);
+                    break;
+                }
+            }
+
+            var parseErrors = new ExceptionDispatchInfo?[pending.Count];
+            Parallel.For(
+                0,
+                pending.Count,
+                new ParallelOptions { MaxDegreeOfParallelism = Math.Min(8, Environment.ProcessorCount) },
+                index =>
+                {
+                    try
+                    {
+                        loaded[pending[index].Index] = ParsePack(pending[index].Request);
+                    }
+                    catch (Exception exception)
+                    {
+                        parseErrors[index] = ExceptionDispatchInfo.Capture(exception);
+                    }
+                });
+            parseErrors.FirstOrDefault(x => x != null)?.Throw();
+            inputError?.Throw();
+            return loaded;
+        }
+
         private PackLoadDetails LoadPackWithDetails(string packFilePath, bool isCaPackFile)
+        {
+            var request = PrepareLoad(packFilePath, isCaPackFile);
+            return TryLoadCached(request) ?? ParsePack(request);
+        }
+
+        private static PackLoadRequest PrepareLoad(string packFilePath, bool isCaPackFile)
         {
             var totalStopwatch = Stopwatch.StartNew();
             var pathSetupStopwatch = Stopwatch.StartNew();
@@ -177,7 +234,12 @@ namespace Shared.Core.PackFiles.Utility
             var fullPath = Path.GetFullPath(packFilePath);
             var fileInfo = new FileInfo(fullPath);
             pathSetupStopwatch.Stop();
+            return new PackLoadRequest(fullPath, fileInfo, isCaPackFile, pathSetupStopwatch.Elapsed.TotalMilliseconds, totalStopwatch);
+        }
 
+        private PackLoadDetails? TryLoadCached(PackLoadRequest request)
+        {
+            var (fullPath, fileInfo, isCaPackFile, pathSetupMs, totalStopwatch) = request;
             var cacheLookupStopwatch = Stopwatch.StartNew();
             var cachedBuild = _vanillaPackFilesCache?.TryBuildContainer(fileInfo);
             cacheLookupStopwatch.Stop();
@@ -196,7 +258,7 @@ namespace Shared.Core.PackFiles.Utility
                     UsedCache: true,
                     cachedBuild.RetainedFileCount,
                     cachedBuild.SkippedWemCount,
-                    pathSetupStopwatch.Elapsed.TotalMilliseconds,
+                    pathSetupMs,
                     cacheLookupStopwatch.Elapsed.TotalMilliseconds,
                     cachedBuild.MetadataValidationMs,
                     cachedBuild.FileIndexBuildMs,
@@ -206,6 +268,13 @@ namespace Shared.Core.PackFiles.Utility
                     totalStopwatch.Elapsed.TotalMilliseconds);
             }
 
+            return null;
+        }
+
+        private static PackLoadDetails ParsePack(PackLoadRequest request)
+        {
+            var (fullPath, _, isCaPackFile, pathSetupMs, totalStopwatch) = request;
+            totalStopwatch.Restart();
             var skippedWemCount = 0;
             var diskParseStopwatch = Stopwatch.StartNew();
             using var fileStream = File.OpenRead(fullPath);
@@ -242,8 +311,8 @@ namespace Shared.Core.PackFiles.Utility
                 UsedCache: false,
                 container.GetFileCount(),
                 skippedWemCount,
-                pathSetupStopwatch.Elapsed.TotalMilliseconds,
-                cacheLookupStopwatch.Elapsed.TotalMilliseconds,
+                pathSetupMs,
+                CacheLookupMs: 0,
                 CacheMetadataValidationMs: 0,
                 CacheFileIndexBuildMs: 0,
                 CachedContainerSetupMs: 0,
@@ -251,6 +320,13 @@ namespace Shared.Core.PackFiles.Utility
                 UsedAllWemFastPath: false,
                 totalStopwatch.Elapsed.TotalMilliseconds);
         }
+
+        private sealed record PackLoadRequest(
+            string FullPath,
+            FileInfo FileInfo,
+            bool IsCaPackFile,
+            double PathSetupMs,
+            Stopwatch TotalStopwatch);
 
         private sealed record PackLoadDetails(
             string PackPath,

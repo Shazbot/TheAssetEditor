@@ -34,7 +34,7 @@ internal sealed class GltfAnimationMetadataLookupCache
 {
     private const uint CacheMagic = 0x434D4147; // GAMC
     private const uint PayloadMagic = 0x58444D47; // GMDX
-    private const int CurrentSchemaVersion = 3;
+    private const int CurrentSchemaVersion = 4;
     private const int CurrentPayloadVersion = 1;
     private const string CacheFileName = "animation-metadata-index.bin";
     private const string LegacyCacheFileName = "animation-metadata-index.br";
@@ -172,7 +172,10 @@ internal sealed class GltfAnimationMetadataLookupCache
         }
     }
 
-    public void Save(IPackFileContainer container, IReadOnlyList<CachedFragment> fragments)
+    public void Save(
+        IPackFileContainer container,
+        IReadOnlyList<CachedFragment> fragments,
+        IReadOnlyList<GltfAnimationDefaultEntry> defaultEntries)
     {
         if (!IsCacheable(container)
             || !TryGetPackStamp(container, out var packStamp))
@@ -181,7 +184,7 @@ internal sealed class GltfAnimationMetadataLookupCache
         EnsureLoaded();
 
         var stopwatch = Stopwatch.StartNew();
-        var payload = BuildPayload(fragments);
+        var payload = BuildPayload(fragments, defaultEntries);
         var binaryBytes = payload.Length;
 
         using var compressor = new Compressor(1);
@@ -401,7 +404,9 @@ internal sealed class GltfAnimationMetadataLookupCache
         }
     }
 
-    private static byte[] BuildPayload(IReadOnlyList<CachedFragment> fragments)
+    private static byte[] BuildPayload(
+        IReadOnlyList<CachedFragment> fragments,
+        IReadOnlyList<GltfAnimationDefaultEntry> defaultEntries)
     {
         var animationIds = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         var animationPaths = new List<string>();
@@ -500,6 +505,14 @@ internal sealed class GltfAnimationMetadataLookupCache
         writer.Write(metadataPaths.Count);
         foreach (var metadataPath in metadataPaths)
             writer.Write(metadataPath);
+
+        writer.Write(defaultEntries.Count);
+        foreach (var entry in defaultEntries)
+        {
+            writer.Write(entry.SkeletonName);
+            writer.Write(entry.SlotName);
+            writer.Write(entry.AnimationFile);
+        }
 
         writer.Flush();
         return stream.ToArray();
@@ -634,8 +647,10 @@ internal sealed class GltfAnimationMetadataLookupCache
             CachedFragmentRuntime[] fragments,
             string[] metadataPaths,
             Dictionary<string, AnimationRange> ranges,
-            int entryCount)
+            int entryCount,
+            GltfAnimationDefaultEntry[] defaultEntries)
         {
+            DefaultEntries = defaultEntries;
             _payload = payload;
             _fragments = fragments;
             _metadataPaths = metadataPaths;
@@ -645,6 +660,7 @@ internal sealed class GltfAnimationMetadataLookupCache
 
         public int FragmentCount => _fragments.Length;
         public int EntryCount { get; }
+        public IReadOnlyList<GltfAnimationDefaultEntry> DefaultEntries { get; }
         public int AnimationCount => _ranges.Count;
         public IEnumerable<string> AnimationPaths => _ranges.Keys;
 
@@ -762,6 +778,14 @@ internal sealed class GltfAnimationMetadataLookupCache
             for (var metadataIndex = 0; metadataIndex < metadataPathCount; metadataIndex++)
                 metadataPaths[metadataIndex] = reader.ReadString();
 
+            var defaultEntryCount = ReadCount(reader, MaxContextCount, "default entry");
+            var defaultEntries = new GltfAnimationDefaultEntry[defaultEntryCount];
+            for (var defaultIndex = 0; defaultIndex < defaultEntryCount; defaultIndex++)
+                defaultEntries[defaultIndex] = new GltfAnimationDefaultEntry(
+                    reader.ReadString(),
+                    reader.ReadString(),
+                    reader.ReadString());
+
             if (stream.Position != payload.Length)
                 throw new InvalidDataException("Animation metadata payload had trailing bytes.");
 
@@ -770,7 +794,8 @@ internal sealed class GltfAnimationMetadataLookupCache
                 fragments,
                 metadataPaths,
                 ranges,
-                entryCount);
+                entryCount,
+                defaultEntries);
         }
 
         private static void EnsurePayloadBytes(byte[] payload, int offset, int count)

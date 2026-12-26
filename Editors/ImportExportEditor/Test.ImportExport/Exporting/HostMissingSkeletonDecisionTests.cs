@@ -1,4 +1,6 @@
 using System.IO.Pipes;
+using System.Net;
+using System.Net.Sockets;
 using System.Text.Json;
 using Editors.ImportExport.Exporting.Exporters.RmvToGltf;
 using WH3AssetHost;
@@ -86,6 +88,58 @@ public sealed class HostMissingSkeletonDecisionTests
             {
             }
         }
+    }
+
+    [Test]
+    public async Task ServeExchangesTheDecisionOverALoopbackSocket()
+    {
+        var factory = new InteractiveRuntimeFactory();
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var token = new string('a', 64);
+        var serverTask = new AssetHostPipeServer(factory).RunConnectAsync(
+            new AssetHostConnectInfo(((IPEndPoint)listener.LocalEndpoint).Port, token),
+            cancellationToken: cancellation.Token);
+        using (var client = await listener.AcceptTcpClientAsync(cancellation.Token))
+        {
+            var stream = client.GetStream();
+            await stream.ReadExactlyAsync(new byte[token.Length], cancellation.Token);
+            await SendAsync(stream, new
+            {
+                protocolVersion = AssetHostProtocol.ProtocolVersion,
+                requestId = "init-socket",
+                command = "initialize",
+                packPaths = new[] { "base.pack" },
+                outputRoot = Path.Combine(Path.GetTempPath(), "asset-host-decision", Guid.NewGuid().ToString("N"))
+            });
+            using var initialize = await ReadJsonAsync(stream);
+            await SendAsync(stream, new
+            {
+                protocolVersion = AssetHostProtocol.ProtocolVersion,
+                requestId = "export-socket",
+                command = "exportModel",
+                assetPath = "model.rigid_model_v2",
+                outputPath = "model.glb"
+            });
+
+            using var decisionRequest = await ReadJsonAsync(stream);
+            Assert.That(decisionRequest.RootElement.GetProperty("command").GetString(), Is.EqualTo("decisionRequest"));
+            await SendAsync(stream, new
+            {
+                protocolVersion = AssetHostProtocol.ProtocolVersion,
+                requestId = decisionRequest.RootElement.GetProperty("requestId").GetString(),
+                command = "decisionResponse",
+                action = "continueWithoutSkeleton"
+            });
+
+            using var export = await ReadJsonAsync(stream);
+            Assert.That(export.RootElement.GetProperty("success").GetBoolean(), Is.True);
+        }
+
+        await serverTask;
+        Assert.That(factory.Runtime!.Decision, Is.EqualTo(MissingSkeletonAction.ContinueWithoutSkeleton));
+        Assert.That(factory.Runtime.Disposed, Is.True);
     }
 
     [Test]

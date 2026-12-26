@@ -226,7 +226,7 @@ public sealed class AssetHostPipeServerTests
         return JsonDocument.Parse(payload!);
     }
 
-    private sealed class FakeRuntimeFactory : IAssetHostRuntimeFactory
+    internal sealed class FakeRuntimeFactory : IAssetHostRuntimeFactory
     {
         public List<FakeRuntime> Created { get; } = [];
 
@@ -241,7 +241,7 @@ public sealed class AssetHostPipeServerTests
         }
     }
 
-    private sealed class FakeRuntime : IAssetHostRuntime
+    internal sealed class FakeRuntime : IAssetHostRuntime
     {
         public bool Disposed { get; private set; }
         public List<AssetHostExportRequest> Exports { get; } = [];

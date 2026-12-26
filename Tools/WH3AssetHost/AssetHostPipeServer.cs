@@ -1,5 +1,7 @@
 using System.Diagnostics;
 using System.IO.Pipes;
+using System.Net;
+using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using Serilog;
@@ -7,12 +9,14 @@ using Serilog;
 namespace WH3AssetHost;
 
 /// <summary>
-/// Serves one client over one byte-mode named pipe. A single dispatch loop is
+/// Serves one client over one byte stream: a named pipe this host creates, or a
+/// loopback TCP connection this host opens. A single dispatch loop is
 /// intentional: pack replacement, export, and shutdown cannot overlap.
 /// </summary>
 public sealed class AssetHostPipeServer
 {
     private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+    private static readonly TimeSpan DefaultConnectTimeout = TimeSpan.FromSeconds(30);
     private readonly IAssetHostRuntimeFactory _runtimeFactory;
     private readonly ILogger _logger;
 
@@ -28,15 +32,7 @@ public sealed class AssetHostPipeServer
         CancellationToken cancellationToken = default)
     {
         ValidatePipeName(pipeName);
-        if (parentProcessId is <= 0)
-            throw new ArgumentOutOfRangeException(nameof(parentProcessId), "The parent PID must be positive.");
-
-        using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        var parentMonitor = parentProcessId.HasValue
-            ? MonitorParentAsync(parentProcessId.Value, stop)
-            : Task.CompletedTask;
-
-        try
+        await RunWithParentMonitorAsync(parentProcessId, async stop =>
         {
             var pipeStartupStopwatch = Stopwatch.StartNew();
             using var pipe = new NamedPipeServerStream(
@@ -49,18 +45,78 @@ public sealed class AssetHostPipeServer
             _logger.Information(
                 "Asset host pipe created in {PipeStartupMs}ms; waiting for client",
                 pipeStartupStopwatch.ElapsedMilliseconds);
+
+            var connectionWaitStopwatch = Stopwatch.StartNew();
+            await pipe.WaitForConnectionAsync(stop);
+            connectionWaitStopwatch.Stop();
+            _logger.Information(
+                "Asset host pipe client connected after {ConnectionWaitMs}ms",
+                connectionWaitStopwatch.ElapsedMilliseconds);
+            await ServeStreamAsync(pipe, stop);
+        }, cancellationToken);
+    }
+
+    /// <summary>
+    /// Connects to a listener on 127.0.0.1, proves who we are with the one-time
+    /// token and then serves the same frame protocol as the pipe mode. Used where
+    /// a named pipe cannot reach the manager (the host runs under Proton).
+    /// </summary>
+    public async Task RunConnectAsync(
+        AssetHostConnectInfo connectInfo,
+        int? parentProcessId = null,
+        CancellationToken cancellationToken = default,
+        TimeSpan? connectTimeout = null)
+    {
+        ArgumentNullException.ThrowIfNull(connectInfo);
+        await RunWithParentMonitorAsync(parentProcessId, async stop =>
+        {
+            using var client = new TcpClient(AddressFamily.InterNetwork) { NoDelay = true };
+            using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop))
+            {
+                deadline.CancelAfter(connectTimeout ?? DefaultConnectTimeout);
+                try
+                {
+                    await client.ConnectAsync(IPAddress.Loopback, connectInfo.Port, deadline.Token);
+                }
+                catch (OperationCanceledException) when (!stop.IsCancellationRequested)
+                {
+                    throw new TimeoutException("Timed out connecting to the asset host manager on 127.0.0.1.");
+                }
+            }
+
+            var stream = client.GetStream();
+            await stream.WriteAsync(Encoding.ASCII.GetBytes(connectInfo.Token), stop);
+            _logger.Information("Asset host connected to the manager on 127.0.0.1");
+            await ServeStreamAsync(stream, stop);
+        }, cancellationToken);
+    }
+
+    private async Task ServeStreamAsync(Stream stream, CancellationToken cancellationToken)
+    {
+        using var dispatcher = new AssetHostDispatcher(
+            _runtimeFactory,
+            new HostMissingSkeletonDecision(stream, cancellationToken));
+        await ServeClientAsync(stream, dispatcher, cancellationToken);
+    }
+
+    private static async Task RunWithParentMonitorAsync(
+        int? parentProcessId,
+        Func<CancellationToken, Task> serve,
+        CancellationToken cancellationToken)
+    {
+        if (parentProcessId is <= 0)
+            throw new ArgumentOutOfRangeException(nameof(parentProcessId), "The parent PID must be positive.");
+
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var parentMonitor = parentProcessId.HasValue
+            ? MonitorParentAsync(parentProcessId.Value, stop)
+            : Task.CompletedTask;
+
+        try
+        {
             try
             {
-                var connectionWaitStopwatch = Stopwatch.StartNew();
-                await pipe.WaitForConnectionAsync(stop.Token);
-                connectionWaitStopwatch.Stop();
-                _logger.Information(
-                    "Asset host pipe client connected after {ConnectionWaitMs}ms",
-                    connectionWaitStopwatch.ElapsedMilliseconds);
-                using var dispatcher = new AssetHostDispatcher(
-                    _runtimeFactory,
-                    new HostMissingSkeletonDecision(pipe, stop.Token));
-                await ServeClientAsync(pipe, dispatcher, stop.Token);
+                await serve(stop.Token);
             }
             catch (OperationCanceledException) when (stop.IsCancellationRequested)
             {
@@ -82,7 +138,7 @@ public sealed class AssetHostPipeServer
     }
 
     private async Task ServeClientAsync(
-        NamedPipeServerStream pipe,
+        Stream stream,
         AssetHostDispatcher dispatcher,
         CancellationToken cancellationToken)
     {
@@ -92,7 +148,7 @@ public sealed class AssetHostPipeServer
             var frameReadStopwatch = Stopwatch.StartNew();
             try
             {
-                payload = await NamedPipeFrameProtocol.ReadFrameAsync(pipe, cancellationToken);
+                payload = await NamedPipeFrameProtocol.ReadFrameAsync(stream, cancellationToken);
                 frameReadStopwatch.Stop();
             }
             catch (AssetHostFrameException exception)
@@ -109,18 +165,18 @@ public sealed class AssetHostPipeServer
                         exception.Message);
                     try
                     {
-                        await NamedPipeFrameProtocol.WriteJsonFrameAsync(pipe, frameErrorResponse, cancellationToken);
+                        await NamedPipeFrameProtocol.WriteJsonFrameAsync(stream, frameErrorResponse, cancellationToken);
                     }
-                    catch (IOException)
+                    catch (Exception writeException) when (IsDisconnect(writeException))
                     {
                     }
                 }
                 break;
             }
-            catch (IOException)
+            catch (Exception exception) when (IsDisconnect(exception))
             {
-                // Named pipe implementations may report a peer disconnect
-                // as an IOException instead of an EOF read.
+                // Pipes and sockets may report a peer disconnect (including a
+                // reset) as an exception instead of an EOF read.
                 break;
             }
             catch (ObjectDisposedException)
@@ -155,7 +211,7 @@ public sealed class AssetHostPipeServer
             var responseWriteStopwatch = Stopwatch.StartNew();
             try
             {
-                await NamedPipeFrameProtocol.WriteJsonFrameAsync(pipe, response, cancellationToken);
+                await NamedPipeFrameProtocol.WriteJsonFrameAsync(stream, response, cancellationToken);
                 responseWriteStopwatch.Stop();
                 processingStopwatch.Stop();
                 _logger.Debug(
@@ -169,7 +225,7 @@ public sealed class AssetHostPipeServer
                     responseWriteStopwatch.ElapsedMilliseconds,
                     processingStopwatch.ElapsedMilliseconds);
             }
-            catch (IOException)
+            catch (Exception exception) when (IsDisconnect(exception))
             {
                 // Client disconnected. The using scope disposes the runtime
                 // through AssetHostDispatcher and ends this one-client host.
@@ -177,6 +233,9 @@ public sealed class AssetHostPipeServer
             }
         }
     }
+
+    private static bool IsDisconnect(Exception exception)
+        => exception is IOException or SocketException;
 
     private static async Task MonitorParentAsync(int parentProcessId, CancellationTokenSource stop)
     {

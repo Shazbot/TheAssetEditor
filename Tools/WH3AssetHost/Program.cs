@@ -129,14 +129,24 @@ internal static class Program
         if (request.Error != null)
             return WriteFailure(2, "InvalidArguments", request.Error);
 
-        // The serve protocol is carried only by the named pipe. This also
+        AssetHostConnectInfo? connectInfo = null;
+        if (request.ConnectFile != null
+            && !AssetHostConnectInfo.TryLoad(request.ConnectFile, out connectInfo, out var connectError))
+        {
+            return WriteFailure(2, "InvalidArguments", connectError);
+        }
+
+        // The serve protocol is carried only by the pipe or socket. This also
         // prevents a future logger configured by a referenced library from
         // corrupting a caller's stdout capture.
         Console.SetOut(TextWriter.Null);
         try
         {
             var server = new AssetHostPipeServer(new HeadlessExportRuntimeFactory());
-            server.RunAsync(request.PipeName, request.ParentProcessId).GetAwaiter().GetResult();
+            var serving = connectInfo == null
+                ? server.RunAsync(request.PipeName, request.ParentProcessId)
+                : server.RunConnectAsync(connectInfo, request.ParentProcessId);
+            serving.GetAwaiter().GetResult();
             return 0;
         }
         catch (Exception exception)
@@ -250,11 +260,28 @@ internal sealed class HeadlessExportRuntime : IAssetHostRuntime
     public IHeadlessPackFileService PackFileService { get; }
     public HeadlessGltfExportService ExportService { get; }
 
+    // The first catalog would otherwise pay for this. It only reads the packs, so
+    // it may outlive a replaced runtime.
+    private static void BuildIndexInBackground(GltfAnimationMetadataContextResolver resolver)
+        => _ = Task.Run(() =>
+        {
+            try
+            {
+                resolver.BuildIndex();
+            }
+            catch (Exception exception)
+            {
+                // The request that needs the index builds it again and reports the error.
+                Log.Warning(exception, "Background animation metadata indexing failed");
+            }
+        });
+
     public static HeadlessExportRuntime Create(
         IReadOnlyList<string> packPaths,
         string? outputRoot = null,
         string? vanillaPackFilesCachePath = null,
-        IMissingSkeletonDecision? missingSkeletonDecision = null)
+        IMissingSkeletonDecision? missingSkeletonDecision = null,
+        bool indexAnimationMetadataInBackground = false)
     {
         if (packPaths.Count == 0)
             throw new InvalidOperationException("At least one --pack path is required.");
@@ -293,7 +320,7 @@ internal sealed class HeadlessExportRuntime : IAssetHostRuntime
             eventHub,
             new SkeletonAnimationLookupCacheOptions(
                 GetAnimationIndexCacheDirectory(),
-                vanillaPackContainers));
+                loadedPacks.Select(x => x.Container).ToHashSet()));
         var animationMetadataCacheOptions = new GltfAnimationMetadataLookupCacheOptions(
             GetAnimationMetadataCacheDirectory(),
             metadataCacheableVanillaContainers);
@@ -305,7 +332,7 @@ internal sealed class HeadlessExportRuntime : IAssetHostRuntime
             compositionResolver,
             skeletonLookup,
             animationMetadataResolver,
-            new GltfAnimationDefaultResolver(packFileService));
+            new GltfAnimationDefaultResolver(animationMetadataResolver));
         var imageSaveHandler = new SystemImageSaveHandler();
         var materialExporter = new DdsToMaterialPngExporter(packFileService, imageSaveHandler);
         var normalExporter = new DdsToNormalPngExporter(packFileService, imageSaveHandler);
@@ -347,6 +374,8 @@ internal sealed class HeadlessExportRuntime : IAssetHostRuntime
             packServiceMs,
             exportPipelineMs);
 
+        if (indexAnimationMetadataInBackground)
+            BuildIndexInBackground(animationMetadataResolver);
         return runtime;
     }
 
@@ -778,7 +807,11 @@ internal sealed class HeadlessExportRuntimeFactory : IAssetHostRuntimeFactory, I
         string? vanillaPackFilesCachePath = null)
     {
         Directory.CreateDirectory(outputRoot);
-        return HeadlessExportRuntime.Create(packPaths, outputRoot, vanillaPackFilesCachePath);
+        return HeadlessExportRuntime.Create(
+            packPaths,
+            outputRoot,
+            vanillaPackFilesCachePath,
+            indexAnimationMetadataInBackground: true);
     }
 
     public IAssetHostRuntime Create(
@@ -792,7 +825,8 @@ internal sealed class HeadlessExportRuntimeFactory : IAssetHostRuntimeFactory, I
             packPaths,
             outputRoot,
             vanillaPackFilesCachePath,
-            missingSkeletonDecision);
+            missingSkeletonDecision,
+            indexAnimationMetadataInBackground: true);
     }
 }
 
@@ -899,12 +933,16 @@ public sealed record CliRequest(
 
 public sealed record ServeCliRequest(string PipeName, int? ParentProcessId, string? Error)
 {
+    /// <summary>Set for `serve --connect`; <see cref="PipeName"/> is then empty.</summary>
+    public string? ConnectFile { get; init; }
+
     public static ServeCliRequest Parse(string[] args)
     {
         string? pipeName = null;
+        string? connectFile = null;
         int? parentProcessId = null;
         if (args.Length == 0 || !string.Equals(args[0], "serve", StringComparison.OrdinalIgnoreCase))
-            return Invalid("Usage: WH3AssetHost serve --pipe <name> [--parent-pid <pid>]");
+            return Invalid("Usage: WH3AssetHost serve (--pipe <name> | --connect <file>) [--parent-pid <pid>]");
 
         for (var index = 1; index < args.Length; index++)
         {
@@ -914,6 +952,11 @@ public sealed record ServeCliRequest(string PipeName, int? ParentProcessId, stri
                     if (!TryReadValue(args, ref index, out var value))
                         return Invalid("--pipe requires a name.");
                     pipeName = value;
+                    break;
+                case "--connect":
+                    if (!TryReadValue(args, ref index, out var file))
+                        return Invalid("--connect requires a file path.");
+                    connectFile = file;
                     break;
                 case "--parent-pid":
                     if (!TryReadValue(args, ref index, out var pidValue)
@@ -929,6 +972,12 @@ public sealed record ServeCliRequest(string PipeName, int? ParentProcessId, stri
             }
         }
 
+        if (connectFile != null)
+        {
+            if (pipeName != null)
+                return Invalid("--pipe and --connect are mutually exclusive.");
+            return new ServeCliRequest(string.Empty, parentProcessId, null) { ConnectFile = connectFile };
+        }
         if (string.IsNullOrWhiteSpace(pipeName))
             return Invalid("--pipe is required.");
         if (!parentProcessId.HasValue)

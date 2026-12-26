@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Text;
 using System.Text.Json;
@@ -107,11 +108,21 @@ public static class NamedPipeFrameProtocol
         if (payload.Length > AssetHostProtocol.MaxFramePayloadBytes)
             throw new ArgumentOutOfRangeException(nameof(payload), "The frame payload is too large.");
 
-        var header = new byte[sizeof(uint)];
-        BinaryPrimitives.WriteUInt32LittleEndian(header, checked((uint)payload.Length));
-        await stream.WriteAsync(header, cancellationToken);
-        await stream.WriteAsync(payload, cancellationToken);
-        await stream.FlushAsync(cancellationToken);
+        // Header and payload go out in one write: over TCP with NODELAY two writes
+        // would be two packets.
+        var length = sizeof(uint) + payload.Length;
+        var frame = ArrayPool<byte>.Shared.Rent(length);
+        try
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(frame, checked((uint)payload.Length));
+            payload.Span.CopyTo(frame.AsSpan(sizeof(uint)));
+            await stream.WriteAsync(frame.AsMemory(0, length), cancellationToken);
+            await stream.FlushAsync(cancellationToken);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(frame);
+        }
     }
 
     private static async Task<int> ReadExactlyOrEofAsync(
