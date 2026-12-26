@@ -108,20 +108,43 @@ namespace Editors.ImportExport.Exporting.Exporters.RmvToGltf.Helpers
             var gltfAnimation = modelRoot.CreateAnimation(animationName);
             var boneCount = frames.Count == 0 ? 0 : Math.Min(frames[0].Position.Count, gltfSkeleton.Data.Count);
 
+            // A track that never changes is written as one key at time 0.
+            var canCollapse = frames.Count > 1 && secondsPerFrame > 0;
+            var constantTracks = new (bool Rotation, bool Translation, bool Scale)[boneCount];
+            for (var boneIndex = 0; canCollapse && boneIndex < boneCount; boneIndex++)
+            {
+                // Exact comparisons: == never matches NaN, so such a track keeps all its keys.
+                constantTracks[boneIndex] = (
+                    frames.All(frame => frame.Rotation[boneIndex] == frames[0].Rotation[boneIndex]),
+                    frames.All(frame => frame.Position[boneIndex] == frames[0].Position[boneIndex]),
+                    frames.All(frame => frame.Scale[boneIndex] == frames[0].Scale[boneIndex]));
+            }
+
+            var allFrames = Enumerable.Range(0, frames.Count).ToArray();
+            int[] firstFrame = [0];
+            int[] TrackFrames(bool isConstant) => isConstant ? firstFrame : allFrames;
+
+            // The clip ends at its last key, so when nothing moves one track has to keep it.
+            var keepClipLength = canCollapse && constantTracks.All(x => x.Rotation && x.Translation && x.Scale);
+
+            Dictionary<float, T> CreateTrack<T>(int[] frameIndices, Func<int, T> valueAt) =>
+                frameIndices.ToDictionary(frameIndex => secondsPerFrame * frameIndex, valueAt);
+
             for (var boneIndex = 0; boneIndex < boneCount; boneIndex++)
             {
-                var translationKeyFrames = new Dictionary<float, SysNum.Vector3>();
-                var rotationKeyFrames = new Dictionary<float, SysNum.Quaternion>();
-                var scaleKeyFrames = new Dictionary<float, SysNum.Vector3>();
+                var constant = constantTracks[boneIndex];
+                var rotationFrames = keepClipLength && boneIndex == 0
+                    ? [0, frames.Count - 1]
+                    : TrackFrames(constant.Rotation);
 
                 // Populate the bone tracks from the raw animation or from the
                 // SuperView-compatible metadata-adjusted pose sequence.
-                for (var frameIndex = 0; frameIndex < frames.Count; frameIndex++)
-                {
-                    translationKeyFrames.Add(secondsPerFrame * frameIndex, GlobalSceneTransforms.FlipVector(frames[frameIndex].Position[boneIndex], doMirror));
-                    rotationKeyFrames.Add(secondsPerFrame * frameIndex, GlobalSceneTransforms.FlipQuaternion(frames[frameIndex].Rotation[boneIndex], doMirror));
-                    scaleKeyFrames.Add(secondsPerFrame * frameIndex, frames[frameIndex].Scale[boneIndex]);
-                }
+                var rotationKeyFrames = CreateTrack(rotationFrames,
+                    frameIndex => GlobalSceneTransforms.FlipQuaternion(frames[frameIndex].Rotation[boneIndex], doMirror));
+                var translationKeyFrames = CreateTrack(TrackFrames(constant.Translation),
+                    frameIndex => GlobalSceneTransforms.FlipVector(frames[frameIndex].Position[boneIndex], doMirror));
+                var scaleKeyFrames = CreateTrack<SysNum.Vector3>(TrackFrames(constant.Scale),
+                    frameIndex => frames[frameIndex].Scale[boneIndex]);
 
                 var boneNode = gltfSkeleton.Data[boneIndex].Item1;
                 gltfAnimation.CreateRotationChannel(boneNode, rotationKeyFrames);
