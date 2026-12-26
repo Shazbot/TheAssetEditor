@@ -64,7 +64,7 @@ internal sealed class SkeletonAnimationLookupCache
             return null;
         }
 
-        if (!TryGetPackStamp(container, out var packStamp))
+        if (!TryGetPackStamp(container.SystemFilePath, out var packStamp))
         {
             _logger.Here().Debug(
                 "Skeleton animation cache SKIP for [{ContainerName}]: pack metadata is unavailable",
@@ -150,7 +150,7 @@ internal sealed class SkeletonAnimationLookupCache
             Dictionary<string, List<AnimationReference>> AnimationsBySkeletonName) discovered)
     {
         if (!_options.CacheableContainers.Contains(container)
-            || !TryGetPackStamp(container, out var packStamp))
+            || !TryGetPackStamp(container.SystemFilePath, out var packStamp))
             return;
 
         EnsureLoaded();
@@ -318,7 +318,7 @@ internal sealed class SkeletonAnimationLookupCache
                 var currentPackPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 foreach (var container in _options.CacheableContainers)
                 {
-                    if (TryGetPackStamp(container, out var currentStamp))
+                    if (TryGetPackStamp(container.SystemFilePath, out var currentStamp))
                         currentPackPaths.Add(currentStamp.PackPath);
                 }
 
@@ -360,10 +360,9 @@ internal sealed class SkeletonAnimationLookupCache
 
     private static bool IsUnchanged(string packPath, CachedPack pack)
     {
-        var file = new FileInfo(packPath);
-        return file.Exists
-            && file.Length == pack.Length
-            && file.LastWriteTimeUtc.Ticks == pack.LastWriteTimeUtcTicks;
+        return TryGetPackStamp(packPath, out var stamp)
+            && stamp.Length == pack.Length
+            && stamp.LastWriteTimeUtcTicks == pack.LastWriteTimeUtcTicks;
     }
 
     private void LogMiss(IPackFileContainer container, string reason)
@@ -377,22 +376,26 @@ internal sealed class SkeletonAnimationLookupCache
     private string GetCacheFilePath()
         => Path.Combine(_options.CacheDirectory, CacheFileName);
 
-    private static bool TryGetPackStamp(IPackFileContainer container, out PackStamp stamp)
+    private static bool TryGetPackStamp(string? packPath, out PackStamp stamp)
     {
         stamp = default;
-        if (string.IsNullOrWhiteSpace(container.SystemFilePath))
+        if (string.IsNullOrWhiteSpace(packPath))
             return false;
 
         try
         {
-            var fileInfo = new FileInfo(container.SystemFilePath);
-            if (!fileInfo.Exists)
+            var fileInfo = new FileInfo(packPath);
+            // A symlink reports its own size and time, not those of the pack it points at.
+            var target = fileInfo.LinkTarget == null
+                ? fileInfo
+                : fileInfo.ResolveLinkTarget(returnFinalTarget: true) as FileInfo;
+            if (target is not { Exists: true })
                 return false;
 
             stamp = new PackStamp(
                 Path.GetFullPath(fileInfo.FullName),
-                fileInfo.Length,
-                fileInfo.LastWriteTimeUtc.Ticks);
+                target.Length,
+                target.LastWriteTimeUtc.Ticks);
             return true;
         }
         catch

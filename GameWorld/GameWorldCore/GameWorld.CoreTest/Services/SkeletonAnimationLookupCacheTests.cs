@@ -44,6 +44,34 @@ namespace GameWorld.Core.Test.Services
             Assert.That(CachedPacks(cachePath), Is.EquivalentTo(new[] { first }));
         }
 
+        [Test]
+        public void SymlinkedPackIsReadAgainWhenItsTargetChanges()
+        {
+            var target = WritePack("target.pack", ("animations\\battle\\a.anim", "human"));
+            var link = Path.Combine(_root, "linked.pack");
+            try
+            {
+                File.CreateSymbolicLink(link, target);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                Assert.Ignore($"This machine does not allow creating symlinks: {exception.Message}");
+            }
+
+            Assert.That(Index(link), Is.EquivalentTo(new[] { "animations\\battle\\a.anim" }));
+            var cachePath = Path.Combine(_root, "cache", "animation-index.br");
+            var written = File.ReadAllBytes(cachePath);
+
+            // A recreated link to the same pack keeps the entry (a new one would carry a new time).
+            File.Delete(link);
+            File.CreateSymbolicLink(link, target);
+            Assert.That(Index(link), Has.Count.EqualTo(1));
+            Assert.That(File.ReadAllBytes(cachePath), Is.EqualTo(written));
+
+            WritePack("target.pack", ("animations\\battle\\changed.anim", "human"));
+            Assert.That(Index(link), Is.EquivalentTo(new[] { "animations\\battle\\changed.anim" }));
+        }
+
         private List<string> Index(string packPath)
         {
             var container = new HeadlessPackFileLoader().LoadPack(packPath);
