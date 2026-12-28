@@ -298,6 +298,13 @@ namespace Editors.PackOptimizer.Core
         /// </summary>
         public bool RemakeEditorLods { get; init; }
         /// <summary>
+        /// Rebuilds LOD 1+ of rigids whose LODs were never reduced (every LOD 1+ has about the LOD0 triangle
+        /// count, see FlatLodDetector), mostly exported vanilla models shipped with copies of LOD0. Independent
+        /// of <see cref="RemakeEditorLods"/>. LOD0, the LOD count, headers and part lists stay as they are.
+        /// On by default.
+        /// </summary>
+        public bool RebuildFlatLods { get; init; } = true;
+        /// <summary>
         /// Runs the report-only audits (LOD audit, asset checks, bone weight audit, cross-rigid ideal-merge
         /// tiers). Turning it off leaves every output file unchanged and only drops those report sections.
         /// </summary>
@@ -349,7 +356,7 @@ namespace Editors.PackOptimizer.Core
         /// (OutputVersionGoldenTests): it pins a hash of the output of the optimizer's deterministic output
         /// stages next to this number, so changing the output without bumping the version fails the test.
         /// </summary>
-        public const int OutputVersion = 57;
+        public const int OutputVersion = 58;
 
         /// <summary>
         /// Version of the consumer scan and probe results (what makes another mod relevant) and of the format

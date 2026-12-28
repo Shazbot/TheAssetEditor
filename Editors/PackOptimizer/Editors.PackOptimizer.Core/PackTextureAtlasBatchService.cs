@@ -230,8 +230,25 @@ namespace Editors.PackOptimizer.Core
 
                 var sourcePaths = source.GetAllFiles().Keys.ToList();
 
+                // Without a variant mesh nothing says which units draw the models, so every stage that judges
+                // reachability or exposure, rewrites models or deletes files stays off. What is left changes
+                // no texel a shader reads: exact compaction (with its usual ownership and consumer checks),
+                // XML minification and rigid model compression.
+                var texturesOnly = !crossRigidOnly && IsTexturesOnlyPack(sourcePaths);
+                if (texturesOnly)
+                {
+                    mergeCompatibleMeshes = false;
+                    optimizeGeometry = false;
+                    crossRigidMerges = false;
+                    buildAtlases = false;
+                    atlasEstimateAfterRepack = false;
+                    downscaleTextures = false;
+                    sharedTextureRepack = false;
+                }
+
                 var outputName = Path.GetFileNameWithoutExtension(outputPath);
                 output = _packFileService.CreateOutputContainer(outputName);
+                CopyDependencyPacks(source, output);
                 state = new BatchState(
                     source,
                     output,
@@ -246,6 +263,7 @@ namespace Editors.PackOptimizer.Core
                 state.ArmyScope = options.ArmyScope;
                 state.SiblingScope = options.SiblingScope;
                 state.CrossRigidOnly = crossRigidOnly;
+                state.TexturesOnly = texturesOnly;
                 state.CrossRigidMergesEnabled =
                     crossRigidMerges || crossRigidOnly;
                 state.BuildAtlases = buildAtlases;
@@ -260,10 +278,12 @@ namespace Editors.PackOptimizer.Core
                 state.DownscaleTextures = downscaleTextures && !crossRigidOnly;
                 state.CompactTextures = compactTextures && !crossRigidOnly;
                 state.DropUnreadAlpha = dropUnreadAlpha && state.CompactTextures;
-                state.RemakeEditorLods = options.RemakeEditorLods;
-                state.ReportDiagnostics = options.ReportDiagnostics;
-                state.PruneDeadFiles = options.PruneDeadFiles && !crossRigidOnly;
-                state.SwitchOpaqueAlphaShaders = options.SwitchOpaqueAlphaShaders && !crossRigidOnly;
+                state.RemakeEditorLods = options.RemakeEditorLods && !texturesOnly;
+                // On by default, so it is cleared here to keep cross-rigid-only reports free of an idle section.
+                state.RebuildFlatLods = options.RebuildFlatLods && !crossRigidOnly && !texturesOnly;
+                state.ReportDiagnostics = options.ReportDiagnostics && !texturesOnly;
+                state.PruneDeadFiles = options.PruneDeadFiles && !crossRigidOnly && !texturesOnly;
+                state.SwitchOpaqueAlphaShaders = options.SwitchOpaqueAlphaShaders && !crossRigidOnly && !texturesOnly;
                 state.EditorLodSettings = EditorLodLevelSettings.Validate(options.EditorLodSettings);
                 state.EditorLodBoneWeight = options.EditorLodBoneWeight;
                 state.EditorLodJointPriority = options.EditorLodJointPriority;
@@ -341,7 +361,7 @@ namespace Editors.PackOptimizer.Core
                     .OrderBy(x => x, StringComparer.OrdinalIgnoreCase)
                     .ToList();
 
-                if (allVmdPaths.Count == 0)
+                if (allVmdPaths.Count == 0 && !texturesOnly)
                     throw new InvalidOperationException("The selected pack contains no .variantmeshdefinition files.");
 
                 ReportProgress(
@@ -357,7 +377,7 @@ namespace Editors.PackOptimizer.Core
                     progress);
                 state.PhaseDurations["Validate VMD roots"] = phaseStopwatch.Elapsed;
 
-                if (vmdRoots.Count == 0)
+                if (vmdRoots.Count == 0 && !texturesOnly)
                 {
                     throw new InvalidOperationException(
                         $"The selected pack contains {allVmdPaths.Count} .variantmeshdefinition file(s), " +
@@ -555,9 +575,9 @@ namespace Editors.PackOptimizer.Core
                         RunGpuWeighted2Estimate(state, cancellationToken);
                     }
                 }
-                // Rebuilds the LODs AssetEditor's old decimator made. Runs here so every later stage
+                // Rebuilds the LODs AssetEditor's old decimator made and flat (never reduced) LOD chains. Runs here so every later stage
                 // (LOD-aware planning, merges, geometry optimisation, repack) sees the new LODs.
-                if (state.RemakeEditorLods && !crossRigidOnly)
+                if ((state.RemakeEditorLods || state.RebuildFlatLods) && !crossRigidOnly)
                 {
                     phaseStopwatch.Restart();
                     RemakeEditorLods(state, cancellationToken, progress);
@@ -797,7 +817,7 @@ namespace Editors.PackOptimizer.Core
                 SaveModifiedDocuments(state, cancellationToken, progress);
                 state.PhaseDurations["Write modified assets"] = phaseStopwatch.Elapsed;
 
-                if (!crossRigidOnly)
+                if (!crossRigidOnly && !texturesOnly)
                 {
                     ReportProgress(progress, "Scanning rewritten dependencies");
                     phaseStopwatch.Restart();
@@ -864,7 +884,11 @@ namespace Editors.PackOptimizer.Core
                     }
                 }
 
-                if (!crossRigidOnly)
+                if (texturesOnly)
+                {
+                    RunTextureCompaction(state, cancellationToken, progress);
+                }
+                else if (!crossRigidOnly)
                 {
                     // Reads the post-atlas, post-merge, post-prune output. Report-only
                     // unless the downscale option is on.
@@ -979,6 +1003,22 @@ namespace Editors.PackOptimizer.Core
                 if (output != null)
                     _packFileService.ReleaseOutputContainer(output);
             }
+        }
+
+        // A pack with textures or WSModels but no variant mesh at all (map assets, prop and texture packs). One
+        // whose variant meshes all fail to parse is not one: it is broken, and still an error.
+        private static bool IsTexturesOnlyPack(IReadOnlyCollection<string> sourcePaths)
+            => sourcePaths.Any(path =>
+                   path.EndsWith(".dds", StringComparison.OrdinalIgnoreCase) ||
+                   path.EndsWith(".wsmodel", StringComparison.OrdinalIgnoreCase)) &&
+               !sourcePaths.Any(path => path.EndsWith(".variantmeshdefinition", StringComparison.OrdinalIgnoreCase));
+
+        // The packs the source declares it needs, in its order. The output has a header of its own, so without
+        // this the game (and mod managers) would no longer know the optimized pack depends on them.
+        private static void CopyDependencyPacks(IPackFileContainer source, IPackFileContainer output)
+        {
+            if (source is PackFileContainer { Header: { } sourceHeader } && output is PackFileContainer { Header: { } outputHeader })
+                outputHeader.DependantFiles = [.. sourceHeader.DependantFiles];
         }
 
         // What the run saved, from the finished output container.

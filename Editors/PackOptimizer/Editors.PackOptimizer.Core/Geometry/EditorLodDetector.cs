@@ -64,6 +64,8 @@ namespace Editors.PackOptimizer.Core
         ScheduleWithLostMirroring,
         /// <summary>LOD triangle counts equal ceil(factor * LOD0 vertex count) on every informative LOD: the old editor's vertex-count bug.</summary>
         VertexCountTarget,
+        /// <summary>Not a detector verdict: LOD 1+ were never reduced (FlatLodDetector).</summary>
+        FlatLods,
     }
 
     public sealed record EditorLodVerdict(bool IsEditorGenerated, EditorLodEvidence Evidence, string Reason, EditorLodSignals Signals);

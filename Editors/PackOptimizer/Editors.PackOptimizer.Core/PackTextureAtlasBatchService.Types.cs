@@ -1145,6 +1145,10 @@ namespace Editors.PackOptimizer.Core
             // Effective only together with CompactTextures.
             public bool DropUnreadAlpha { get; set; }
             public bool RemakeEditorLods { get; set; }
+            public bool RebuildFlatLods { get; set; }
+            // The source has textures or WSModels but no variant mesh: only texture compaction, XML minification and
+            // compression run.
+            public bool TexturesOnly { get; set; }
             // Report-only audits and ideal-merge tiers; Check mode always runs them.
             public bool ReportDiagnostics { get; set; } = true;
             // Opt-in removal of source files nothing reaches or mentions (see DeadFiles.cs).

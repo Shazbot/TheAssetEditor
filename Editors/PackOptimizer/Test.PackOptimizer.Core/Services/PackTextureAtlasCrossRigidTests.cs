@@ -21021,6 +21021,10 @@ oatlas_{index}.wsmodel",
             [56] = "16AFD48B29182B062A5395A8C9533AB89D5C5CD76D4E463392A3B16202ADEC9B",
             // 57: t_xml_distortion / t_xml_distortion_noise no longer block rotated packing on the compiled-shader-verified shaders (plus direction slots the shader never binds); the pinned stages hold no such material, so the hash is unchanged.
             [57] = "16AFD48B29182B062A5395A8C9533AB89D5C5CD76D4E463392A3B16202ADEC9B",
+            // 58: rigids whose LOD 1+ were never reduced are rebuilt from LOD0 (RebuildFlatLods, default on); the pinned hash gains a flat-LOD fixture.
+            // Also in 58: the output keeps the source's dependency packs, and a pack without variant meshes is compacted (textures only)
+            // instead of refused, and campaign start positions are stored uncompressed; the pinned stages cover none of these.
+            [58] = "FD2231B2E30C8048FC1BC1B2991C6A8545F10D217DAE0D07566ADBCC9E743D19",
         };
 
         private static string ComputeOutputGoldenHash()
@@ -21115,6 +21119,12 @@ oatlas_{index}.wsmodel",
             RunEditorLodRemake(editorLodRigid);
             for (var lod = 1; lod < editorLodRigid.ModelList.Length; lod++)
                 AddModel("editorlod" + lod, editorLodRigid.ModelList[lod][0]);
+
+            // Flat LODs: copies of LOD0, rebuilt by the flat-chain rule alone.
+            var flatLodRigid = CreateFlatLodRigid(24);
+            RunEditorLodRemake(flatLodRigid, OnlyFlatRule);
+            for (var lod = 1; lod < flatLodRigid.ModelList.Length; lod++)
+                AddModel("flatlod" + lod, flatLodRigid.ModelList[lod][0]);
 
             // Battle-presence model: two subcultures of one culture, a second culture, a unit without a
             // subculture; pack-affected and unaffected units. Built with the optimizer's default army scope.

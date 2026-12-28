@@ -10,6 +10,7 @@ using Editors.ImportExport.TextureAtlas;
 
 using Shared.Core.PackFiles;
 using Shared.Core.PackFiles.Models;
+using Shared.Core.PackFiles.Models.Containers;
 using Shared.Core.PackFiles.Utility;
 using Shared.Core.Services;
 using Shared.Core.Settings;
@@ -926,6 +927,15 @@ namespace Editors.PackOptimizer.Core
             sb.AppendLine("Summary");
             sb.AppendLine("-------");
             sb.AppendLine($"Validated source VMD roots: {vmdRoots.Count}");
+            if (state.TexturesOnly)
+            {
+                sb.AppendLine(
+                    "Mode: textures only (the pack has no .variantmeshdefinition files): exact texture compaction, " +
+                    "XML minification and rigid model compression; every other stage was skipped, whatever its option says.");
+            }
+
+            if (state.Output is PackFileContainer { Header.DependantFiles: { Count: > 0 } dependencies })
+                sb.AppendLine($"Dependency packs kept: {string.Join(", ", dependencies)}");
             sb.AppendLine(
                 $"Atlas VMD population: {(state.AtlasAllVmdsEnabled ? "PACK-WIDE" : "GAMEPLAY-USED")}");
             sb.AppendLine($"Atlas VMD roots: {state.AtlasVmdRootCount:N0} / {state.SourceVmdRootCount:N0}");

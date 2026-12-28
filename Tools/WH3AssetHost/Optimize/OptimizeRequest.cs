@@ -89,7 +89,8 @@ public sealed record OptimizeOptionsRequest(
     bool? PruneDeadFiles = null,
     bool? SwitchOpaqueAlphaShaders = null,
     string? ArmyScope = null,
-    string? SiblingScope = null)
+    string? SiblingScope = null,
+    bool? RebuildFlatLods = null)
 {
     public PackOptimizerOptions ToOptimizerOptions()
     {
@@ -111,6 +112,7 @@ public sealed record OptimizeOptionsRequest(
             DropUnreadAlpha = DropUnreadAlpha ?? defaults.DropUnreadAlpha,
             CompressRigidModels = CompressRigidModels ?? defaults.CompressRigidModels,
             RemakeEditorLods = RemakeEditorLods ?? defaults.RemakeEditorLods,
+            RebuildFlatLods = RebuildFlatLods ?? defaults.RebuildFlatLods,
             ReportDiagnostics = ReportDiagnostics ?? defaults.ReportDiagnostics,
             PruneDeadFiles = PruneDeadFiles ?? defaults.PruneDeadFiles,
             SwitchOpaqueAlphaShaders = SwitchOpaqueAlphaShaders ?? defaults.SwitchOpaqueAlphaShaders,

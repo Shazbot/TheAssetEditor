@@ -17,7 +17,7 @@ using Shared.Core.Settings;
 // Headless runner for PackOptimizer.Run, for measuring the batch tool's runtime
 // and checking that an optimisation leaves its output unchanged (fingerprint.txt).
 //
-//   PackOptimizerBench [--source <pack>] [--game-dir <data folder>] [--out <folder>] [--tag <name>] [--atlases true] [--editor-lods false] [--report-diagnostics false] [--prune-dead-files true] [--switch-opaque-alpha true] [--editor-lod-levels 0.02:locked,0.04:locked:cap2,0.08:free:attr0.5:bone0.5:cap2] [--army-scope culture|subculture] [--sibling-scope model|pack] [--atlas-order before-repack|after-repack-estimate] [--atlas-repack-charge true|false] [--atlas-repack-charge-scale 1.0] [--atlas-sibling-policy all-or-nothing|partial-priced]
+//   PackOptimizerBench [--source <pack>] [--game-dir <data folder>] [--out <folder>] [--tag <name>] [--atlases true] [--editor-lods false] [--flat-lods true|false] [--report-diagnostics false] [--prune-dead-files true] [--switch-opaque-alpha true] [--editor-lod-levels 0.02:locked,0.04:locked:cap2,0.08:free:attr0.5:bone0.5:cap2] [--army-scope culture|subculture] [--sibling-scope model|pack] [--atlas-order before-repack|after-repack-estimate] [--atlas-repack-charge true|false] [--atlas-repack-charge-scale 1.0] [--atlas-sibling-policy all-or-nothing|partial-priced]
 //                      [--cross-rigid-merges false] [--xr-physical-mib-per-draw N] [--xr-resident-mib-per-draw N] [--xr-growth-cap-mib N] [--xr-min-single-vmd-draws N] [--xr-max-drawcall-increase N|inf] [--xr-drawcall-price X|inf] [--xr-drawcall-frontier true] [--lod-weights w0,w1,w2,w3] [--xr-joint-cap N]
 //                      [--repack-min-set-kib N] [--repack-min-group-kib N]
 //                      [--consumer <pack>]... [--consumer-list <file>] [--source-index <n>]
@@ -331,6 +331,9 @@ internal static class Program
                 PruneDeadFiles = options.GetValueOrDefault("prune-dead-files", "false").Equals("true", StringComparison.OrdinalIgnoreCase),
                 ReportDiagnostics = !options.GetValueOrDefault("report-diagnostics", "true").Equals("false", StringComparison.OrdinalIgnoreCase),
                 RemakeEditorLods = !options.GetValueOrDefault("editor-lods", "true").Equals("false", StringComparison.OrdinalIgnoreCase),
+                RebuildFlatLods = options.TryGetValue("flat-lods", out var flatLods)
+                    ? flatLods.Equals("true", StringComparison.OrdinalIgnoreCase)
+                    : new PackOptimizerOptions().RebuildFlatLods,
                 EditorLodBoneWeight = float.Parse(options.GetValueOrDefault("editor-lod-bone-weight", new PackOptimizerOptions().EditorLodBoneWeight.ToString(CultureInfo.InvariantCulture)), CultureInfo.InvariantCulture),
                 EditorLodUpdateNearestWeights = options.GetValueOrDefault("editor-lod-update-nearest", "false").Equals("true", StringComparison.OrdinalIgnoreCase),
                 EditorLodJointPriority = options.GetValueOrDefault("editor-lod-joint-priority", "false").Equals("true", StringComparison.OrdinalIgnoreCase),

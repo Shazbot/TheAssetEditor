@@ -306,6 +306,11 @@ namespace Shared.Core.PackFiles.Utility
             return doesGameFilesSupportCompression;
         }
 
+        // CA packs compress every .esf except the campaign start positions (startpos.esf, aaastartpos.esf),
+        // which are always stored plain.
+        private static bool IsCampaignStartPosition(string fileName)
+            => fileName.EndsWith("startpos.esf", StringComparison.OrdinalIgnoreCase);
+
         public static CompressionFormat GetCompressionFormat(GameInformation gameInformation, string fileName)
         {
             var extension = Path.GetExtension(fileName);
@@ -337,7 +342,7 @@ namespace Shared.Core.PackFiles.Utility
 
             // Anything that isn't preferrably None, Lzma1, or Lz4 is set to Zstd unless the game doesn't support that in which case use None
             // Lzma1 is a legacy format so only use it if it's all the game can use even though games with other formats can use it
-            if (NoneFileTypes.Contains(extension))
+            if (NoneFileTypes.Contains(extension) || IsCampaignStartPosition(fileName))
                 return CompressionFormat.None;
             else if (compressionFormats.Count == 1 && compressionFormats.Contains(CompressionFormat.Lzma1))
                 return CompressionFormat.Lzma1;

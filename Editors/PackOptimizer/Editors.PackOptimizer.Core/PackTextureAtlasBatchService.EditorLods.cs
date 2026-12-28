@@ -10,13 +10,15 @@ namespace Editors.PackOptimizer.Core
 {
     public sealed partial class PackTextureAtlasBatchService
     {
-        // Rebuilds LOD 1+ of rigids that AssetEditor's old decimator generated (EditorLodDetector).
+        // Rebuilds LOD 1+ of rigids that AssetEditor's old decimator generated (EditorLodDetector) and of
+        // rigids whose LOD 1+ were never reduced (FlatLodDetector).
         // LOD0, the LOD count, the LOD headers and every LOD's part list and materials stay as they are;
         // only the meshes of LOD 1+ are replaced, so WSModel material tables remain valid.
         private const int EditorLodMaxLevels = 16;
         private const float EditorLodErrorLimitedShare = 0.8f;
         // The error cap of a hard-capped re-run: far past any real error, and its square stays finite.
         private const float EditorLodUncappedError = 1.0e6f;
+        private const int FlatLodReportLimit = 40;
 
         // The inputs of one rebuilt part, kept so the hard triangle cap can simplify it again.
         private sealed record EditorLodGroupInput(
@@ -38,6 +40,9 @@ namespace Editors.PackOptimizer.Core
 
         private sealed record PastCapPart(string Rigid, int Lod, int Part, int OldTriangles, int Triangles, float Error);
 
+        // Triangle counts of a rebuilt flat rigid, one entry per LOD (LOD0 first).
+        private sealed record FlatLodRigid(string Rigid, long[] Before, long[] After);
+
         private sealed class EditorLodRemakeResult
         {
             public int Candidates { get; set; }
@@ -47,6 +52,9 @@ namespace Editors.PackOptimizer.Core
             public int RigidsRemade { get; set; }
             public int LodsReplaced { get; set; }
             public int LodsKeptNotLighter { get; set; }
+            // Flat rigids only: LODs that took the meshes of the lightened LOD above (also in LodsReplaced).
+            public int LodsCopiedFromAbove { get; set; }
+            public List<FlatLodRigid> FlatRigids { get; } = [];
             public int PartsRebuilt { get; set; }
             public int PartsKeptTooLarge { get; set; }
             public int PartsKeptNotReduced { get; set; }
@@ -126,11 +134,17 @@ namespace Editors.PackOptimizer.Core
                 if (rmv == null)
                     continue;
 
-                var verdict = EditorLodDetector.Analyze(rmv);
-                if (!verdict.IsEditorGenerated)
+                // The two rules are independent; a flat rigid never matches the editor's factor schedule.
+                var verdict = state.RemakeEditorLods ? EditorLodDetector.Analyze(rmv) : null;
+                EditorLodEvidence evidence;
+                if (verdict?.IsEditorGenerated == true)
+                    evidence = verdict.Evidence;
+                else if (state.RebuildFlatLods && FlatLodDetector.IsFlat(rmv))
+                    evidence = EditorLodEvidence.FlatLods;
+                else
                     continue;
 
-                result.Detected[verdict.Evidence] = result.Detected.GetValueOrDefault(verdict.Evidence) + 1;
+                result.Detected[evidence] = result.Detected.GetValueOrDefault(evidence) + 1;
 
                 if (state.Consumers?.TryBlock(rigidPath, "editor LOD remake") == true)
                 {
@@ -162,11 +176,15 @@ namespace Editors.PackOptimizer.Core
 
                 try
                 {
-                    if (RebuildEditorLods(state, rigidPath, rmv, maps!, vertexFactory, cancellationToken))
+                    var flat = evidence == EditorLodEvidence.FlatLods;
+                    var trianglesBefore = flat ? EditorLodTriangleCounts(rmv) : null;
+                    if (RebuildEditorLods(state, rigidPath, rmv, maps!, flat, vertexFactory, cancellationToken))
                     {
+                        if (flat)
+                            result.FlatRigids.Add(new FlatLodRigid(rigidPath, trianglesBefore!, EditorLodTriangleCounts(rmv)));
                         state.EditorLodRemadeRigids.Add(rigidPath);
                         result.RigidsRemade++;
-                        result.Remade[verdict.Evidence] = result.Remade.GetValueOrDefault(verdict.Evidence) + 1;
+                        result.Remade[evidence] = result.Remade.GetValueOrDefault(evidence) + 1;
                     }
                     else
                     {
@@ -182,6 +200,9 @@ namespace Editors.PackOptimizer.Core
                 }
             }
         }
+
+        private static long[] EditorLodTriangleCounts(RmvFile rmv)
+            => rmv.ModelList.Select(lod => lod.Sum(model => (long)model.Mesh.IndexList.Length / 3)).ToArray();
 
         // Called once, right before the modified assets are saved: from here the remade rigids are
         // ordinary modified rigids.
@@ -271,6 +292,7 @@ namespace Editors.PackOptimizer.Core
             string rigidPath,
             RmvFile rmv,
             int[][][] maps,
+            bool flat,
             VertexFactory vertexFactory,
             CancellationToken cancellationToken)
         {
@@ -279,6 +301,7 @@ namespace Editors.PackOptimizer.Core
             var lodCount = rmv.ModelList.Length;
             var previousTriangles = lod0.Sum(model => (long)model.Mesh.IndexList.Length / 3);
             var anyReplaced = false;
+            var lodAboveLightened = false;
 
             for (var lod = 1; lod < lodCount; lod++)
             {
@@ -523,8 +546,19 @@ namespace Editors.PackOptimizer.Core
 
                 if (pendingRebuilt == 0 || newTriangles >= previousTriangles)
                 {
+                    // The old LOD of a flat rigid is a full LOD0 copy, so keeping it would make this LOD heavier
+                    // than the already lightened one above; it takes that LOD's meshes instead, when the parts match.
+                    // previousTriangles stays: this LOD now has the count of the one above.
+                    if (flat && lodAboveLightened && oldTriangles > previousTriangles &&
+                        HasSameEditorLodLayout(rmv.ModelList[lod - 1], parts))
+                    {
+                        CopyEditorLodFromAbove(result, rmv, lod, vertexFactory);
+                        continue;
+                    }
+
                     result.LodsKeptNotLighter++;
                     previousTriangles = oldTriangles;
+                    lodAboveLightened = false;
                     continue;
                 }
 
@@ -586,10 +620,58 @@ namespace Editors.PackOptimizer.Core
                     result.CappedLodsStillHeavier++;
                 previousTriangles = newTriangles;
                 anyReplaced = true;
+                lodAboveLightened = true;
             }
 
             return anyReplaced;
         }
+
+        // Same parts in the same order with the same material and vertex format, so meshes can move across LODs.
+        private static bool HasSameEditorLodLayout(RmvModel[] above, RmvModel[] parts)
+            => above.Length == parts.Length &&
+               Enumerable.Range(0, parts.Length).All(i =>
+                   EditorLodMaterialKey(above[i]) == EditorLodMaterialKey(parts[i]) &&
+                   above[i].Material?.BinaryVertexFormat == parts[i].Material?.BinaryVertexFormat);
+
+        private static void CopyEditorLodFromAbove(EditorLodRemakeResult result, RmvFile rmv, int lod, VertexFactory vertexFactory)
+        {
+            var level = Math.Min(lod, EditorLodMaxLevels - 1);
+            for (var g = 0; g < rmv.ModelList[lod].Length; g++)
+            {
+                var model = rmv.ModelList[lod][g];
+                var vertexSize = (long)vertexFactory.GetVertexSize(model.Material.BinaryVertexFormat, rmv.Header.Version);
+                result.TrianglesBefore[level] += model.Mesh.IndexList.Length / 3;
+                result.BytesBefore[level] += vertexSize * model.Mesh.VertexList.Length + sizeof(ushort) * (long)model.Mesh.IndexList.Length;
+                model.Mesh = CopyEditorLodMesh(rmv.ModelList[lod - 1][g].Mesh);
+                result.TrianglesAfter[level] += model.Mesh.IndexList.Length / 3;
+                result.BytesAfter[level] += vertexSize * model.Mesh.VertexList.Length + sizeof(ushort) * (long)model.Mesh.IndexList.Length;
+                UpdateEditorLodBoundingBox(model);
+            }
+
+            result.LodsReplaced++;
+            result.LodsReplacedByLevel[level]++;
+            result.LodsCopiedFromAbove++;
+        }
+
+        // A deep copy: later stages rewrite vertices and indices in place, so LODs must not share them.
+        private static RmvMesh CopyEditorLodMesh(RmvMesh source)
+            => new()
+            {
+                VertexList = source.VertexList.Select(vertex => new CommonVertex
+                {
+                    Position = vertex.Position,
+                    Normal = vertex.Normal,
+                    BiNormal = vertex.BiNormal,
+                    Tangent = vertex.Tangent,
+                    Uv = vertex.Uv,
+                    Uv1 = vertex.Uv1,
+                    Colour = vertex.Colour,
+                    WeightCount = vertex.WeightCount,
+                    BoneIndex = (byte[])vertex.BoneIndex?.Clone()!,
+                    BoneWeight = (float[])vertex.BoneWeight?.Clone()!,
+                }).ToArray(),
+                IndexList = (ushort[])source.IndexList.Clone(),
+            };
 
         // LOD0 components (vertices welded by position, then joined by triangles) that have no triangle in the
         // simplified result: what the simplifier (or prune) made disappear.
@@ -1120,7 +1202,7 @@ namespace Editors.PackOptimizer.Core
 
         private static void AppendEditorLodsSection(StringBuilder sb, BatchState state)
         {
-            if (!state.RemakeEditorLods)
+            if (!state.RemakeEditorLods && !state.RebuildFlatLods)
                 return;
 
             var r = state.EditorLods;
@@ -1140,6 +1222,9 @@ namespace Editors.PackOptimizer.Core
                         (r.Settings[level - 1].Method == EditorLodSimplifyMethod.Update ? " update" : string.Empty) +
                         (!r.Settings[level - 1].HardTriangleCap ? string.Empty
                             : r.Settings[level - 1].CapErrorScale > 0 ? $" cap x{r.Settings[level - 1].CapErrorScale.ToString("0.###", inv)}" : " cap"))));
+            sb.AppendLine(
+                $"Rules: editor-schedule LODs {(state.RemakeEditorLods ? "on" : "off")}, " +
+                $"flat (unreduced) LOD chains {(state.RebuildFlatLods ? "on" : "off")}");
             string Tiers(Dictionary<EditorLodEvidence, int> counts)
                 => counts.Count == 0
                     ? "(none)"
@@ -1152,6 +1237,8 @@ namespace Editors.PackOptimizer.Core
                     : string.Join(", ", r.Skipped.OrderBy(x => x.Key, StringComparer.Ordinal).Select(x => $"{x.Key}={x.Value:N0}"))));
             sb.AppendLine(
                 $"LODs replaced: {r.LodsReplaced:N0}; LODs kept because the rebuild was not lighter than the LOD above: {r.LodsKeptNotLighter:N0}");
+            if (state.RebuildFlatLods)
+                sb.AppendLine($"Flat rigids: LODs that took the meshes of the lighter LOD above: {r.LodsCopiedFromAbove:N0}");
             sb.AppendLine(
                 $"Parts rebuilt: {r.PartsRebuilt:N0}; parts kept (merged part over 65535 vertices): {r.PartsKeptTooLarge:N0}; " +
                 $"parts kept (too small to reduce): {r.PartsKeptNotReduced:N0}");
@@ -1197,6 +1284,21 @@ namespace Editors.PackOptimizer.Core
                     $"({Change(r.TrianglesBefore[level], r.TrianglesAfter[level]).ToString("+0.0;-0.0;0.0", inv)} %), " +
                     $"bytes {r.BytesBefore[level]:N0} -> {r.BytesAfter[level]:N0} " +
                     $"({Change(r.BytesBefore[level], r.BytesAfter[level]).ToString("+0.0;-0.0;0.0", inv)} %)");
+            }
+
+            if (r.FlatRigids.Count != 0)
+            {
+                sb.AppendLine("Flat rigids rebuilt (triangles per LOD, before -> after):");
+                var heaviest = r.FlatRigids.OrderByDescending(x => x.Before[0]).ThenBy(x => x.Rigid, StringComparer.Ordinal);
+                foreach (var entry in heaviest.Take(FlatLodReportLimit))
+                {
+                    sb.AppendLine(
+                        $"  {entry.Rigid}: {string.Join("/", entry.Before.Select(x => x.ToString(inv)))} -> " +
+                        string.Join("/", entry.After.Select(x => x.ToString(inv))));
+                }
+
+                if (r.FlatRigids.Count > FlatLodReportLimit)
+                    sb.AppendLine($"  and {r.FlatRigids.Count - FlatLodReportLimit:N0} more");
             }
 
             if (r.BoneWeight > 0 || r.JointPriority)
